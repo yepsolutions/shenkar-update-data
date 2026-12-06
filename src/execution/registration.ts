@@ -1,0 +1,216 @@
+/**
+ * Unrecognized graduate's registration (REGISTRATION_APPLY): ONE approval creates the graduate's Alumni record and one
+ * Education record for it. This module builds the verified, side-effect-free plan; executor.ts runs it step by step.
+ *
+ * Duplicates: nothing is created when an active Alumni record already carries the ID (9-digit form or without leading
+ * zeros), or any Alumni record carries the email in email_main / email_extra (exact, case-insensitive). Exception, so a
+ * retry is safe even without the local state: the record whose id this backend already wrote into the subitem's
+ * text_mm90g839 is this registration's own record and is adopted.
+ */
+import type { MItem, MondayApi } from "../domain";
+import { ValidationError } from "../errors";
+import { BOARDS, type BoardSpec } from "../mapping/boards";
+import { comparableOfItem, hashComparable } from "../mapping/convert";
+import { FACULTY_OTHER, SHENKAR_INSTITUTION, facultyOfDepartment } from "../mapping/registration";
+import type { ChangeRequest, RegistrationFields } from "../validation/change";
+import { convertField, type PlanDeps } from "./plan";
+
+export interface CreateStep {
+  boardId: string;
+  name: string;
+  values: Record<string, unknown>;
+  ownerColumn: string;
+  ownerValue: string;
+  /** Records of this owner before the create (for reconciling a lost answer). */
+  baselineIds: string[];
+  /** column → hash of the comparable value (no plaintext at rest) */
+  after: Record<string, string>;
+  types: Record<string, string>;
+  /** An identical active record of this owner already exists: adopt it instead of creating (Education only). */
+  existingId?: string;
+}
+
+export interface RegistrationPlan {
+  nationalId: string;
+  /** This registration's own Alumni record (id in text_mm90g839, verified): the Alumni part is already done. */
+  adoptedAlumniId?: string;
+  alumni: CreateStep;
+  education: CreateStep;
+}
+
+export type RegistrationStage = "alumni" | "education";
+
+/** The persisted part of a create step: same shape as a create intent of plan.ts, so `reconcile` handles it. */
+export function createIntentOf(s: CreateStep) {
+  return {
+    kind: "create" as const,
+    boardId: s.boardId,
+    ownerColumn: s.ownerColumn,
+    ownerValue: s.ownerValue,
+    baselineIds: s.baselineIds,
+    after: s.after,
+    types: s.types,
+  };
+}
+
+/** Persisted before each mutation of a registration (ids, the national ID as for every create intent, and hashes). */
+export function registrationIntent(plan: RegistrationPlan, stage: RegistrationStage, alumniId: string | null) {
+  return {
+    kind: "register" as const,
+    stage,
+    nationalId: plan.nationalId,
+    alumniId,
+    alumni: createIntentOf(plan.alumni),
+    education: createIntentOf(plan.education),
+  };
+}
+export type RegistrationIntent = ReturnType<typeof registrationIntent>;
+
+export function isRegistrationIntent(v: unknown): v is RegistrationIntent {
+  return !!v && typeof v === "object" && (v as { kind?: unknown }).kind === "register";
+}
+
+/** The ID as written by the portal (9 digits) and without leading zeros, as older records may hold it. */
+export function idForms(nationalId: string): string[] {
+  const stripped = nationalId.replace(/^0+/, "");
+  return stripped && stripped !== nationalId ? [nationalId, stripped] : [nationalId];
+}
+
+const ownerText = (item: MItem, column: string) => (item.columns[column]?.text ?? "").trim();
+
+/** Active Alumni records whose national_id is exactly one of the ID's forms. */
+export async function findAlumniById(api: MondayApi, nationalId: string): Promise<MItem[]> {
+  const spec = BOARDS.alumni;
+  const forms = idForms(nationalId);
+  const found = new Map<string, MItem>();
+  for (const form of forms) {
+    for (const i of await api.findItemsByColumn(spec.id, spec.ownerColumn, form)) {
+      if (i.boardId === spec.id && i.state === "active" && forms.includes(ownerText(i, spec.ownerColumn))) found.set(i.id, i);
+    }
+  }
+  return [...found.values()];
+}
+
+const normalizeEmail = (s: string) => s.trim().toLowerCase();
+
+function emailsOf(item: MItem, column: string): string[] {
+  const col = item.columns[column];
+  if (!col) return [];
+  return [col.text ?? "", typeof col.value?.email === "string" ? col.value.email : ""].map(normalizeEmail).filter(Boolean);
+}
+
+/**
+ * Alumni records whose email_main or email_extra is exactly this email (case-insensitive). Same approach as the
+ * portal's login match (alumniEmailMatch.ts): a `contains_text` search per column, then an exact check of each result.
+ */
+export async function findAlumniByEmail(api: MondayApi, email: string): Promise<MItem[]> {
+  const spec = BOARDS.alumni;
+  const want = normalizeEmail(email);
+  const found = new Map<string, MItem>();
+  for (const column of ["email_main", "email_extra"]) {
+    for (const i of await api.findItemsByText(spec.id, column, want)) {
+      if (i.boardId !== spec.id) continue;
+      if ([...emailsOf(i, "email_main"), ...emailsOf(i, "email_extra")].includes(want)) found.set(i.id, i);
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * The Alumni record this backend created for this registration on an earlier attempt (its id is in text_mm90g839),
+ * read directly (not via search, which may lag behind a new item). Anything inconsistent stops the change.
+ */
+async function ownAlumniRecord(api: MondayApi, req: ChangeRequest): Promise<string | undefined> {
+  const id = req.targetRecordId;
+  if (!id) return undefined;
+  const item = await api.getItem(id);
+  if (!item || item.state !== "active") throw new ValidationError("REGISTRATION_RECORD_NOT_ACTIVE");
+  if (item.boardId !== BOARDS.alumni.id) throw new ValidationError("REGISTRATION_RECORD_WRONG_BOARD");
+  if (!idForms(req.nationalId).includes(ownerText(item, BOARDS.alumni.ownerColumn)))
+    throw new ValidationError("REGISTRATION_RECORD_MISMATCH");
+  return item.id;
+}
+
+/** Education values from the estimates, with the portal's department rule (educationUsesFreeDegree). */
+export function educationFields(f: RegistrationFields): Record<string, string> {
+  const out: Record<string, string> = { institution: SHENKAR_INSTITUTION };
+  const faculty = f.department_estimate ? facultyOfDepartment(f.department_estimate) : null;
+  if (faculty && faculty !== FACULTY_OTHER) {
+    out.faculty = faculty;
+    out.department = f.department_estimate;
+  } else {
+    out.faculty = FACULTY_OTHER;
+    if (f.department_estimate) out.degree_free = f.department_estimate;
+  }
+  if (/^\d{4}$/.test(f.graduation_year_estimate)) out.end_year = f.graduation_year_estimate;
+  return out;
+}
+
+async function buildCreate(
+  deps: PlanDeps,
+  spec: BoardSpec,
+  raw: Record<string, string>,
+  ownerValue: string,
+  name: string,
+  adoptIdentical: boolean,
+): Promise<CreateStep> {
+  const values: Record<string, unknown> = {};
+  const after: Record<string, string> = {};
+  const types: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === "") continue; // optional value not supplied: the column stays empty
+    const c = await convertField(deps, spec, k, v); // unknown label / bad value → ValidationError, before any write
+    values[k] = c.monday;
+    after[k] = hashComparable(k, c.comparable);
+    types[k] = c.def.type;
+  }
+  values[spec.ownerColumn] = ownerValue;
+  const owned = (await deps.api.findItemsByColumn(spec.id, spec.ownerColumn, ownerValue)).filter((i) => i.boardId === spec.id);
+  const identical = adoptIdentical
+    ? owned.filter(
+        (i) =>
+          i.state === "active" &&
+          ownerText(i, spec.ownerColumn) === ownerValue &&
+          Object.keys(after).every((c) => hashComparable(c, comparableOfItem(types[c]!, i.columns[c])) === after[c]),
+      )
+    : [];
+  return {
+    boardId: spec.id,
+    name: spec.itemName({}, name),
+    values,
+    ownerColumn: spec.ownerColumn,
+    ownerValue,
+    baselineIds: owned.map((i) => i.id),
+    after,
+    types,
+    existingId: identical[0]?.id,
+  };
+}
+
+export async function buildRegistrationPlan(req: ChangeRequest, deps: PlanDeps): Promise<RegistrationPlan> {
+  if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
+  const alumni = BOARDS.alumni;
+  const education = BOARDS.education;
+  await deps.schema.assertOwnerColumn(alumni);
+  await deps.schema.assertOwnerColumn(education);
+  const f = req.fields;
+  const name = req.alumniName || `${f.first_name} ${f.last_name}`;
+
+  // Every value of both records is converted first: a bad value or a missing label fails before anything is created.
+  const alumniStep = await buildCreate(
+    deps,
+    alumni,
+    { first_name: f.first_name, last_name: f.last_name, mobile: f.mobile, email_main: f.email_main },
+    req.nationalId,
+    name,
+    false,
+  );
+  const educationStep = await buildCreate(deps, education, educationFields(f), req.nationalId, name, true);
+
+  const own = await ownAlumniRecord(deps.api, req);
+  if ((await findAlumniById(deps.api, req.nationalId)).some((i) => i.id !== own))
+    throw new ValidationError("GRADUATE_ALREADY_EXISTS");
+  if ((await findAlumniByEmail(deps.api, f.email_main)).some((i) => i.id !== own)) throw new ValidationError("EMAIL_IN_USE");
+
+  return { nationalId: req.nationalId, adoptedAlumniId: own, alumni: alumniStep, education: educationStep };
+}

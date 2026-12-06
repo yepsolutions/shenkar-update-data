@@ -182,6 +182,28 @@ export class MondayClient implements MondayApi {
     throw new MondayTransientError("too many pages while listing items");
   }
 
+  /** Same query the portal uses for its email login match: items_page with a `contains_text` rule. */
+  async findItemsByText(boardId: string, columnId: string, value: string): Promise<MItem[]> {
+    const out: MItem[] = [];
+    let cursor: string | null = null;
+    for (let page = 0; page < 20; page++) {
+      const d: any = await this.read(
+        cursor
+          ? `query($c:String!){ next_items_page(cursor:$c, limit:100){ cursor items{ ${ITEM_FRAGMENT} } } }`
+          : `query($b:ID!,$rules:[ItemsQueryRule!]){ boards(ids:[$b]){ items_page(limit:100, query_params:{rules:$rules, operator:and}){ cursor items{ ${ITEM_FRAGMENT} } } } }`,
+        cursor
+          ? { c: cursor }
+          : { b: boardId, rules: [{ column_id: columnId, compare_value: [value], operator: "contains_text" }] },
+      );
+      const p: any = cursor ? d.next_items_page : d.boards?.[0]?.items_page;
+      if (!p) return out;
+      for (const raw of p.items) out.push(this.toItem(raw, boardId));
+      cursor = p.cursor;
+      if (!cursor) return out;
+    }
+    throw new MondayTransientError("too many pages while listing items");
+  }
+
   async listSubitems(parentId: string): Promise<MItem[]> {
     const d = await this.read<{ items: any[] }>(
       `query($ids:[ID!]){ items(ids:$ids){ subitems{ ${ITEM_FRAGMENT} } } }`,

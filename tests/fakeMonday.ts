@@ -111,6 +111,13 @@ export class FakeMonday implements MondayApi {
       .filter((i) => i.boardId === boardId && i.state === "active" && (i.columns[columnId]?.text ?? "").includes(value.replace(/^0+/, "")))
       .map((i) => structuredClone(i));
   }
+  async findItemsByText(boardId: string, columnId: string, value: string) {
+    // monday contains_text: loose, case-insensitive substring; callers must re-check exactly.
+    const want = value.toLowerCase();
+    return [...this.items.values()]
+      .filter((i) => i.boardId === boardId && i.state === "active" && (i.columns[columnId]?.text ?? "").toLowerCase().includes(want))
+      .map((i) => structuredClone(i));
+  }
   async listSubitems(parentId: string) {
     return [...this.items.values()].filter((i) => i.parentId === parentId).map((i) => structuredClone(i));
   }

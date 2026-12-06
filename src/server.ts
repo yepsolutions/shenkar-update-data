@@ -40,7 +40,9 @@ const executor = new Executor({
   schema: new SchemaGuard(api),
   log,
   convert: { phoneCountry: config.DEFAULT_PHONE_COUNTRY },
+  registrationApply: config.REGISTRATION_APPLY,
 });
+log.info("registration_apply", { enabled: config.REGISTRATION_APPLY });
 const worker = new Worker(store, executor, log);
 const app = createApp({ store, log, config, executor, kick: () => worker.kick(20_000) });
 

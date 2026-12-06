@@ -15,6 +15,14 @@ const schema = z.object({
   MAX_ATTEMPTS: z.preprocess(emptyToUndef, z.coerce.number().int().min(1).default(5)),
   DEFAULT_PHONE_COUNTRY: z.preprocess(emptyToUndef, z.string().length(2).default("IL")),
   LOG_LEVEL: z.preprocess(emptyToUndef, z.enum(["debug", "info", "warn", "error"]).default("info")),
+  /**
+   * Switch, on by default: approving an unrecognized graduate's registration creates the Alumni and Education records.
+   * "false" = previous behaviour exactly (registration left for manual review, old change-id pattern only).
+   */
+  REGISTRATION_APPLY: z.preprocess(
+    (v) => (v === undefined || v === "" ? undefined : String(v).trim().toLowerCase()),
+    z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
+  ),
 });
 
 export type Config = z.infer<typeof schema>;

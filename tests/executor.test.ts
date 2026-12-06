@@ -227,7 +227,8 @@ describe("safety rules", () => {
   });
 
   it("leaves unmatched-graduate requests for manual review without any writes", async () => {
-    const w = world({ reqType: "בוגר שלא זוהה" });
+    // REGISTRATION_APPLY off = previous behaviour (with it on, tests/registration.test.ts covers this shape)
+    const w = world({ reqType: "בוגר שלא זוהה", registrationApply: false });
     const s = addSub(w, { board: "בקשת זיהוי", op: "הוספה", field: "__new_record__", newValue: "{}" });
     expect(await run(w, s)).toMatchObject({ status: "manual_review", code: "UNMATCHED_GRADUATE" });
     expect(w.fake.mutations).toHaveLength(0);

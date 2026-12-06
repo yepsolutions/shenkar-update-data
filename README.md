@@ -26,10 +26,11 @@ monday ──webhook──▶ POST /handle-approval ──▶ durable job queue 
 4. Column must be in the board's writable allow-list (identity/system columns excluded), its live type must match, labels must exist (no label auto-creation).
 5. **Last executed approval wins.** `existingValue` / `existingFields` are historical information, never preconditions: a changed current value does not reject an approved change. Instead, changes touching the same graduate on the same board run strictly one at a time (durable per-target lock in SQLite; a busy change is deferred and retried, not failed).
 6. Ambiguity (duplicate graduate, missing owner, wrong board…) ⇒ stop.
-* Delete = `archive_item` only, on Education/Career/Community; **never** the Alumni board, never Referrals. Unmatched-graduate requests are left for manual review with no writes.
+* Delete = `archive_item` only, on Education/Career/Community; **never** the Alumni board, never Referrals. Unmatched-graduate requests are left for manual review with no writes, except an unrecognized graduate's registration when `REGISTRATION_APPLY` is on (see below).
 
 ### Idempotency / crash handling
-Key = `CHG-REQ-…-NNN`. Per change: `processing(validating → mutating → mutated) → applied | failed | manual_review`.
+Key = `CHG-REQ-…-NNN` (with `REGISTRATION_APPLY` on also `CHG-REQ-U-<14 hex>-NNN` for registrations and
+`CHG-REF-<14 hex>-NNN` for the portal's referrals; other ids are ignored). Per change: `processing(validating → mutating → mutated) → applied | failed | manual_review`.
 The plan (ids + hashes of values, no plaintext) is persisted **before** the mutation. After a crash or an ambiguous
 response the executor **reconciles from monday's state** (update: value equals before/after; archive: item state;
 create: new item for that graduate not in the pre-mutation baseline whose fields match) and only re-mutates when the
@@ -66,6 +67,38 @@ change is still marked `בוצע`. Each record is re-verified right before its w
 target list is persisted before the first write; after a partial failure or crash the retry only writes records still pending.
 The same last-executed-wins rule applies (records are re-fetched at execution time). Ordinary `interest_status` updates from the portal remain regular single-field updates.
 
+## Unrecognized graduate's registration (`REGISTRATION_APPLY`, on by default)
+The portal sends a graduate it could not identify as a request with parent `req_type` = `בוגר שלא זוהה`, the ID in
+`id_entered` (`alumni_id` empty), `ext_req_id` = `REQ-U-<14 hex>`, and one subitem: operation `הוספה`, target label empty
+(or `בקשת זיהוי` once that label exists), `text_mm94m751` = `__new_record__`, JSON `fields` = `first_name`, `last_name`,
+`mobile`, `email_main`, `department_estimate`, `graduation_year_estimate`, `note`, `id_entered`. Only exactly this shape
+is a registration; anything else under that request type stays `UNMATCHED_GRADUATE` (manual review, no writes).
+
+One approval of that subitem (code in `src/execution/registration.ts`, executor steps in `executor.ts`):
+1. Checks: `id_entered` is 9 digits with a valid check digit (the portal's rule) and equals the JSON's `id_entered`;
+   first name, last name and email are present; every value converts and every label exists (nothing is created otherwise).
+2. Duplicates: an **active** Alumni record with the ID (9-digit form or without leading zeros) ⇒ `GRADUATE_ALREADY_EXISTS`;
+   any Alumni record with the email in `email_main` or `email_extra` (exact, case-insensitive; `contains_text` search then an
+   exact check, as the portal's login match) ⇒ `EMAIL_IN_USE`. Sync `נכשל`, nothing created. Exception: the record whose
+   id is already in the subitem's `text_mm90g839` is this registration's own record and is adopted (read directly, not searched).
+3. Alumni record (board `5107220847`): name = parent `alumni_name`; `national_id`, `first_name`, `last_name`, `mobile`,
+   `email_main`. Nothing else. Its id is recorded in SQLite and then written to `text_mm90g839` right away.
+4. Education record (board `5107220873`): `alumni_id` = the ID, `institution` = `שנקר. הנדסה. עיצוב. אמנות`; a listed
+   Shenkar department ⇒ its `faculty` and `department` (list copied from the portal's `taxonomies.json` into
+   `src/mapping/registration.ts`); otherwise `faculty` = `אחר` and the typed text in `degree_free`; `end_year` only for a
+   4-digit year; `degree_type` empty. An identical active record of that ID is adopted instead of created.
+5. Parent `alumni_id` = the ID (`req_type` unchanged), then sync `בוצע` and `text_mm90g839` = the Alumni record id.
+
+If the Alumni record was created and the Education write failed, the subitem shows `נכשל`; approving it again adopts the
+Alumni record (step 2's exception) and creates only the Education record. A lost monday answer or a crash is reconciled as
+for ordinary creates. `REGISTRATION_APPLY=false` restores the previous behaviour exactly (old id pattern only,
+`UNMATCHED_GRADUATE`).
+
+Limits: monday's search can lag behind a just-created item. If a create's answer is lost and the search does not show the
+new record yet, the change ends `MUTATION_FAILED_NOT_APPLIED`; approving again then stops with `GRADUATE_ALREADY_EXISTS`
+(no second record) and needs a person to link the subitem (`text_mm90g839`) to the record. `mobile` must be digits with
+optional `+`, spaces, `-`, `(`, `)` (7–15 digits), otherwise `INVALID_VALUE_INVALID_PHONE`; the portal does not check it.
+
 ## Sync / parent status
 Subitem `color_mm90k1tq`: `בתהליך` → `בוצע` / `נכשל`.
 
@@ -91,7 +124,8 @@ until no newer request arrived, so a stale calculation can never be the last wri
 result: the parent stays dirty and the worker's periodic sweep retries it.
 
 ## Environment
-See `.env.example`. Required: `MONDAY_API_TOKEN`. `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
+See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switch `REGISTRATION_APPLY` (on when unset or empty; `false` turns
+registration applying off; any other value is refused at start-up). `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
 
 ## Local development
 ```bash
@@ -128,5 +162,7 @@ JSON lines; only ids, states and error codes. Keys that can carry personal data/
 `npm run deploy` builds and runs `mapps code:push`. **Do not deploy yet:** the idempotency/crash-recovery state lives in a local SQLite
 file (`DB_PATH`), and monday code containers have no persistent disk. After a restart or redeploy the state is lost, so already-applied
 changes would be processed again (duplicate record creation, updates re-applied). Needed first: move the state store to a persistent
-backend (monday's managed database or an external DB) and keep a single writer. Also required: `mapps init` (app id / `.mappsrc`),
+backend (monday's managed database or an external DB) and keep a single writer. Registrations are partly protected against
+a lost state: their own Alumni record is found again through `text_mm90g839` (never a second one), and the Education record
+through the identical-record check; if that Education record was edited in between, a re-run would create a second one. Also required: `mapps init` (app id / `.mappsrc`),
 environment variables via `mapps code:env`, listening on the port monday code expects, and a Node version with `node:sqlite` (or the new store).

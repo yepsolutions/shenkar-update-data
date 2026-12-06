@@ -10,13 +10,22 @@ import {
   ValidationError,
 } from "../errors";
 import type { Logger } from "../logger";
-import { LABELS, PARENT_BOARD_ID, SUBITEM_BOARD_ID, SUB_COLS } from "../mapping/boards";
+import { BOARDS, LABELS, PARENT_BOARD_ID, PARENT_COLS, SUBITEM_BOARD_ID, SUB_COLS } from "../mapping/boards";
 import { comparableOfItem, type ConvertOpts } from "../mapping/convert";
 import type { SchemaGuard } from "../monday/schema";
 import type { Store } from "../store/store";
-import { CHANGE_ID_RE, parseChange, type ChangeRequest } from "../validation/change";
+import { changeIdPattern, parseChange, type ChangeRequest } from "../validation/change";
 import { ParentStatusSync } from "./parentStatus";
 import { buildPlan, intentOf, reconcile, type Intent, type Plan } from "./plan";
+import {
+  buildRegistrationPlan,
+  createIntentOf,
+  isRegistrationIntent,
+  registrationIntent,
+  type CreateStep,
+  type RegistrationIntent,
+  type RegistrationPlan,
+} from "./registration";
 
 export interface ExecutorDeps {
   api: MondayApi;
@@ -24,6 +33,8 @@ export interface ExecutorDeps {
   schema: SchemaGuard;
   log: Logger;
   convert: ConvertOpts;
+  /** REGISTRATION_APPLY switch; on unless exactly false (false = previous behaviour). */
+  registrationApply?: boolean;
 }
 
 export type Outcome =
@@ -36,6 +47,10 @@ export class Executor {
 
   constructor(private readonly d: ExecutorDeps) {
     this.parents = new ParentStatusSync(d.api, d.store, d.log);
+  }
+
+  private get registration(): boolean {
+    return this.d.registrationApply !== false;
   }
 
   /** For an applied create: the id of its record if that record no longer exists/active on the expected board. */
@@ -101,7 +116,7 @@ export class Executor {
     if (text(sub, SUB_COLS.decision) !== LABELS.approved) return { status: "ignored", reason: "not_approved" };
     if (expectedParentId && sub.parentId !== expectedParentId) return { status: "ignored", reason: "parent_mismatch" };
     const changeId = text(sub, SUB_COLS.changeId);
-    if (!CHANGE_ID_RE.test(changeId)) {
+    if (!changeIdPattern(this.registration).test(changeId)) {
       log.warn("missing_or_invalid_change_id", { subitemId });
       return { status: "ignored", reason: "invalid_change_id" };
     }
@@ -199,7 +214,7 @@ export class Executor {
     if (!sub.parentId) throw new ValidationError("PARENT_MISSING");
     const parent = await api.getItem(sub.parentId);
     if (!parent || parent.boardId !== PARENT_BOARD_ID) throw new ValidationError("PARENT_NOT_FOUND");
-    return { sub, req: parseChange(sub, parent) };
+    return { sub, req: parseChange(sub, parent, { registration: this.registration }) };
   }
 
   private async run(
@@ -213,12 +228,24 @@ export class Executor {
   ): Promise<Outcome> {
     const { api, store, log } = this.d;
 
-    if (phase === "mutated") return this.finalize(changeId, owner, subitemId, resultItemId);
+    if (phase === "mutated") {
+      let done: unknown = null;
+      try {
+        done = intentJson ? JSON.parse(intentJson) : null;
+      } catch {
+        done = null; // not a registration; finalize exactly as before
+      }
+      if (isRegistrationIntent(done) && resultItemId)
+        return this.finalizeRegistration(changeId, owner, subitemId, resultItemId, done.nationalId);
+      return this.finalize(changeId, owner, subitemId, resultItemId);
+    }
 
     if (phase === "mutating") {
       // Crash (or ambiguous error) after the intent was recorded: reconcile before anything else.
       if (!intentJson) throw new ManualReviewError("INTENT_MISSING");
-      const rec = await reconcile(api, JSON.parse(intentJson) as Intent);
+      const recorded = JSON.parse(intentJson);
+      if (isRegistrationIntent(recorded)) return this.resumeRegistration(changeId, owner, subitemId, recorded, depth);
+      const rec = await reconcile(api, recorded as Intent);
       log.info("reconciled", { changeId, result: rec.status });
       if (rec.status === "applied") {
         store.setMutated(changeId, owner, rec.itemId ?? null);
@@ -233,6 +260,7 @@ export class Executor {
     await this.d.schema.assertControlLabels();
     await this.d.schema.assertTechnicalColumns();
     const { req } = await this.loadAndParse(subitemId);
+    if (req.op === "register") return this.runRegistration(changeId, owner, subitemId, req);
     const parentOf = req.parentId;
     // Sequential execution per graduate+board: the last successfully executed approval determines the value.
     if (!store.acquireLock(`${req.board.id}:${req.nationalId}`, changeId)) {
@@ -280,6 +308,149 @@ export class Executor {
     }
     store.setMutated(changeId, owner, newId);
     return this.finalize(changeId, owner, subitemId, newId);
+  }
+
+  // ---- registration of an unrecognized graduate (REGISTRATION_APPLY) ---------------------------------------------
+  // Steps: Alumni record (created, or adopted from text_mm90g839) → progress recorded locally, then its id written to
+  // text_mm90g839 → Education record (created, or an identical one adopted) → parent alumni_id → sync בוצע.
+  // Every step is idempotent or reconciled from monday, so a crash or a lost answer never creates a second record, and a
+  // lost local state never a second Alumni record (the Education record is then found by the identical-record check).
+
+  /** Idempotent control-column write: an unknown outcome is retried later, never a manual-review case. */
+  private async controlWrite(boardId: string, itemId: string, values: Record<string, unknown>) {
+    try {
+      await this.d.api.changeColumns(boardId, itemId, values);
+    } catch (e) {
+      if (e instanceof MondayUncertainError) throw new MondayTransientError("control write outcome unknown");
+      throw e;
+    }
+  }
+
+  private async runRegistration(changeId: string, owner: string, subitemId: string, req: ChangeRequest): Promise<Outcome> {
+    const { store, log } = this.d;
+    // Same per-graduate locks as ordinary changes on these two boards.
+    for (const boardId of [BOARDS.alumni.id, BOARDS.education.id]) {
+      if (!store.acquireLock(`${boardId}:${req.nationalId}`, changeId)) {
+        log.info("target_busy", { changeId });
+        throw new DeferredError("TARGET_BUSY");
+      }
+    }
+    const plan = await buildRegistrationPlan(req, this.d);
+    store.renew(changeId, owner);
+
+    await this.setSync(subitemId, LABELS.syncRunning);
+    await this.refreshParent(req.parentId);
+    // Last look before the irreversible step: still approved?
+    await this.loadAndParse(subitemId);
+
+    let alumniId = plan.adoptedAlumniId ?? null;
+    if (alumniId) {
+      log.info("registration_alumni_adopted", { changeId, itemId: alumniId });
+    } else {
+      store.beginMutation(changeId, owner, registrationIntent(plan, "alumni", null));
+      alumniId = await this.createStep(plan.alumni, changeId, owner);
+      log.info("registration_alumni_created", { changeId, itemId: alumniId });
+    }
+    return this.registrationEducation(changeId, owner, subitemId, plan, alumniId);
+  }
+
+  private async registrationEducation(
+    changeId: string,
+    owner: string,
+    subitemId: string,
+    plan: RegistrationPlan,
+    alumniId: string,
+  ): Promise<Outcome> {
+    const { store, log } = this.d;
+    // Progress first in SQLite, then in monday: a retry adopts this Alumni record even without the local state.
+    store.beginMutation(changeId, owner, registrationIntent(plan, "education", alumniId));
+    await this.controlWrite(SUBITEM_BOARD_ID, subitemId, { [SUB_COLS.targetRecordId]: alumniId });
+    if (plan.education.existingId) {
+      log.info("create_skipped_identical_exists", { itemId: plan.education.existingId, board: plan.education.boardId });
+    } else {
+      const educationId = await this.createStep(plan.education, changeId, owner);
+      log.info("registration_education_created", { changeId, itemId: educationId });
+    }
+    store.setMutated(changeId, owner, alumniId);
+    return this.finalizeRegistration(changeId, owner, subitemId, alumniId, plan.nationalId);
+  }
+
+  /** One create, with the same lost-answer handling as ordinary creates. */
+  private async createStep(step: CreateStep, changeId: string, owner: string): Promise<string> {
+    const { api, store, log } = this.d;
+    try {
+      return await api.createItem(step.boardId, step.name, step.values);
+    } catch (e) {
+      if (e instanceof MondayRejectedError) {
+        store.clearIntent(changeId, owner);
+        throw e;
+      }
+      if (e instanceof MondayUncertainError || e instanceof MondayTransientError) {
+        log.warn("mutation_outcome_uncertain", { changeId });
+        const rec = await reconcile(api, createIntentOf(step)); // ambiguity → ManualReviewError
+        if (rec.status === "applied" && rec.itemId) return rec.itemId;
+        store.clearIntent(changeId, owner);
+        throw new ValidationError("MUTATION_FAILED_NOT_APPLIED");
+      }
+      throw e;
+    }
+  }
+
+  /** Crash or ambiguous error in the middle of a registration: reconcile the step that was in flight. */
+  private async resumeRegistration(
+    changeId: string,
+    owner: string,
+    subitemId: string,
+    intent: RegistrationIntent,
+    depth: number,
+  ): Promise<Outcome> {
+    const { api, store, log } = this.d;
+    let alumniId = intent.alumniId;
+    if (intent.stage === "alumni") {
+      const rec = await reconcile(api, intent.alumni);
+      log.info("reconciled", { changeId, result: rec.status });
+      if (rec.status === "applied" && rec.itemId) {
+        alumniId = rec.itemId;
+        store.beginMutation(changeId, owner, { ...intent, stage: "education", alumniId });
+      }
+    }
+    if (alumniId) {
+      // Make sure monday knows the Alumni record of this registration before anything else.
+      await this.controlWrite(SUBITEM_BOARD_ID, subitemId, { [SUB_COLS.targetRecordId]: alumniId });
+      if (intent.stage === "education") {
+        const rec = await reconcile(api, intent.education);
+        log.info("reconciled", { changeId, result: rec.status });
+        if (rec.status === "applied") {
+          store.setMutated(changeId, owner, alumniId);
+          return this.finalizeRegistration(changeId, owner, subitemId, alumniId, intent.nationalId);
+        }
+      }
+    }
+    if (depth >= 1) throw new ManualReviewError("RETRY_AFTER_RECONCILE_EXHAUSTED");
+    // Start again from validation: the Alumni record (if any) is adopted via text_mm90g839, the duplicate rules apply.
+    store.clearIntent(changeId, owner);
+    return this.run(changeId, owner, subitemId, "validating", null, null, depth + 1);
+  }
+
+  /** Both records exist: link the parent request to the graduate (alumni_id = the ID), then mark the subitem done. */
+  private async finalizeRegistration(
+    changeId: string,
+    owner: string,
+    subitemId: string,
+    alumniId: string,
+    nationalId: string,
+  ): Promise<Outcome> {
+    const { api, log } = this.d;
+    const sub = await api.getItem(subitemId);
+    if (sub?.parentId) {
+      const parent = await api.getItem(sub.parentId);
+      if (parent && parent.boardId === PARENT_BOARD_ID && text(parent, PARENT_COLS.nationalId) !== nationalId) {
+        // Only alumni_id is written; req_type and the reviewer's columns are never touched.
+        await this.controlWrite(PARENT_BOARD_ID, parent.id, { [PARENT_COLS.nationalId]: nationalId });
+        log.info("registration_parent_linked", { changeId, parentId: parent.id });
+      }
+    }
+    return this.finalize(changeId, owner, subitemId, alumniId);
   }
 
   private async execute(plan: Plan, changeId: string, owner: string): Promise<string | null> {

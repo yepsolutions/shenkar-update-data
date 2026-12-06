@@ -32,6 +32,8 @@ export interface MondayApi {
   getBoardColumns(boardId: string): Promise<ColumnDef[]>;
   /** Items (active) whose text column equals value; caller must re-check equality locally. */
   findItemsByColumn(boardId: string, columnId: string, value: string): Promise<MItem[]>;
+  /** Items whose column contains the text (monday `contains_text`, loose); caller must re-check exactly. */
+  findItemsByText(boardId: string, columnId: string, value: string): Promise<MItem[]>;
   listSubitems(parentId: string): Promise<MItem[]>;
   /** Mutations: throw MondayRejectedError (definitely not applied) or MondayUncertainError (unknown). */
   changeColumns(boardId: string, itemId: string, values: Record<string, unknown>): Promise<void>;

@@ -102,7 +102,7 @@ export async function verifyTarget(api: MondayApi, spec: BoardSpec, req: ChangeR
   return item;
 }
 
-async function convertField(
+export async function convertField(
   deps: PlanDeps,
   spec: BoardSpec,
   column: string,
@@ -121,6 +121,8 @@ async function convertField(
 }
 
 export async function buildPlan(req: ChangeRequest, deps: PlanDeps): Promise<Plan> {
+  // A registration has no verified graduate yet: it has its own plan (registration.ts), never this one.
+  if (req.op === "register") throw new ValidationError("REGISTRATION_NOT_PLANNED_HERE");
   const spec = req.board;
   await deps.schema.assertOwnerColumn(spec);
   const graduate = await verifyGraduate(deps.api, req.nationalId);

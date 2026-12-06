@@ -15,6 +15,8 @@ export const PARENT_COLS = {
   extReqId: "ext_req_id",
   application: "color_mm9085gm",
   reqStatus: "req_status", // reviewer's decision: NEVER written by this backend
+  /** Unrecognized graduate's registration: the 9-digit ID the applicant entered (alumni_id is empty there). */
+  idEntered: "id_entered",
 } as const;
 
 export const SUB_COLS = {
@@ -48,6 +50,7 @@ export const LABELS = {
   opUpdate: "עדכון",
   opDelete: "מחיקה",
   reqExisting: "עדכון בוגר קיים",
+  reqUnmatched: "בוגר שלא זוהה",
   unmatchedTarget: "בקשת זיהוי",
 } as const;
 

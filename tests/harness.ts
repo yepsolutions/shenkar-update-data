@@ -18,7 +18,7 @@ export interface World {
   clock: { t: number };
 }
 
-export function world(opts: { reqType?: string } = {}): World {
+export function world(opts: { reqType?: string; registrationApply?: boolean } = {}): World {
   const fake = new FakeMonday();
   const clock = { t: 1_000_000 };
   const store = new Store(":memory:", () => clock.t, 60_000, 5);
@@ -28,6 +28,7 @@ export function world(opts: { reqType?: string } = {}): World {
     schema: new SchemaGuard(fake, 600_000, () => clock.t),
     log: silentLogger,
     convert: { phoneCountry: "IL" },
+    registrationApply: opts.registrationApply,
   });
   const worker = new Worker(store, exec, silentLogger, 1000, 3);
   fake.add(PARENT_BOARD_ID, PARENT, {
