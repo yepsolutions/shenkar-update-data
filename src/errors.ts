@@ -46,6 +46,19 @@ export class MondayTransientError extends Error {
   }
 }
 
+/**
+ * A search answered without the expected board/page (e.g. the board was not returned). Fail closed: an empty list
+ * would look like "no such record". Before any mutation the change fails; while a mutation may be in flight
+ * (reconciling) it goes to manual review.
+ */
+export class MondayIncompleteError extends Error {
+  readonly code = "MONDAY_SEARCH_INCOMPLETE";
+  constructor(message: string) {
+    super(message);
+    this.name = "MondayIncompleteError";
+  }
+}
+
 export class LeaseLostError extends Error {
   constructor() {
     super("lease lost");

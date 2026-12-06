@@ -87,6 +87,14 @@ export class Store {
         dirty INTEGER NOT NULL DEFAULT 0,
         lock_until INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS registrations(
+        record_id TEXT PRIMARY KEY,
+        id_key TEXT NOT NULL,
+        email_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS registrations_id_key ON registrations(id_key);
+      CREATE INDEX IF NOT EXISTS registrations_email_key ON registrations(email_key);
     `);
     // Migration for state files created before job kinds existed.
     const cols = this.db.prepare("PRAGMA table_info(jobs)").all() as Array<{ name: string }>;
@@ -300,6 +308,27 @@ export class Store {
     const dup = this.db.prepare("SELECT 1 AS x FROM jobs WHERE subitem_id=? AND kind=? AND state='pending'").get(j.subitem_id, j.kind);
     if (dup) return this.completeJob(id);
     this.db.prepare("UPDATE jobs SET state='pending', run_after=? WHERE id=?").run(this.now() + delayMs, id);
+  }
+
+  // ---- Alumni records created by registrations ---------------------------
+  // monday's search can lag seconds behind a new item; this local list closes that window between two registrations
+  // of the same person. Keys are hashes of the ID / normalized email (no plaintext). Lost on a state loss: accepted.
+
+  rememberRegistration(recordId: string, idKey: string, emailKey: string) {
+    this.db
+      .prepare(
+        "INSERT INTO registrations(record_id,id_key,email_key,created_at) VALUES(?,?,?,?) ON CONFLICT(record_id) DO UPDATE SET id_key=excluded.id_key, email_key=excluded.email_key",
+      )
+      .run(recordId, idKey, emailKey, this.now());
+  }
+
+  registeredRecords(idKey: string, emailKey: string): { byId: string[]; byEmail: string[] } {
+    const ids = (sql: string, key: string) =>
+      (this.db.prepare(sql).all(key) as Array<{ record_id: string }>).map((r) => r.record_id);
+    return {
+      byId: ids("SELECT record_id FROM registrations WHERE id_key=? ORDER BY created_at", idKey),
+      byEmail: ids("SELECT record_id FROM registrations WHERE email_key=? ORDER BY created_at", emailKey),
+    };
   }
 
   // ---- parent status sync (see ParentStatusSync) ------------------------

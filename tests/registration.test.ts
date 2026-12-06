@@ -1,13 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config";
-import { MondayRejectedError, MondayUncertainError } from "../src/errors";
+import { MondayIncompleteError, MondayRejectedError, MondayUncertainError } from "../src/errors";
 import { Executor } from "../src/execution/executor";
+import { registrationEmailKey } from "../src/execution/registration";
 import { createLogger, type Logger } from "../src/logger";
 import { BOARDS, PARENT_BOARD_ID } from "../src/mapping/boards";
 import { isValidIsraeliId } from "../src/mapping/registration";
+import { MondayClient } from "../src/monday/client";
 import { SchemaGuard } from "../src/monday/schema";
 import { Store } from "../src/store/store";
-import { CHANGE_ID_RE, CHANGE_ID_RE_EXTENDED } from "../src/validation/change";
+import { CHANGE_ID_RE, CHANGE_ID_RE_EXTENDED, changeIdPattern } from "../src/validation/change";
 import { lost } from "./fakeMonday";
 import { PARENT, addSub, world, type World } from "./harness";
 
@@ -37,6 +39,11 @@ const alumniItems = (w: World) => [...w.fake.items.values()].filter((i) => i.boa
 const educationItems = (w: World) => [...w.fake.items.values()].filter((i) => i.boardId === BOARDS.education.id);
 const creates = (w: World, boardId: string) => w.fake.mutations.filter((m) => m.kind === "create" && m.args.boardId === boardId);
 const sync = (w: World, id: string) => w.fake.col(id, "color_mm90k1tq");
+/** The only monday write is the staff reason (text_mm903ne6) of UNMATCHED_GRADUATE. */
+const onlyReasonWritten = (w: World) =>
+  w.fake.mutations.length === 1 &&
+  JSON.stringify(Object.keys(w.fake.mutations[0]!.args.values)) === JSON.stringify(["text_mm903ne6"]) &&
+  String(w.fake.mutations[0]!.args.values.text_mm903ne6).endsWith("[UNMATCHED_GRADUATE]");
 
 /** The harness world, turned into a registration request as the portal writes it. */
 function regWorld(opts: { registrationApply?: boolean; parent?: Record<string, string> } = {}): World {
@@ -79,7 +86,7 @@ function regSub(
   });
 }
 
-function executorWith(w: World, log: Logger, store: Store = w.store, registrationApply?: boolean) {
+function executorWith(w: World, log: Logger, store: Store = w.store, registrationApply?: boolean, referralApply?: boolean) {
   return new Executor({
     api: w.fake,
     store,
@@ -87,6 +94,7 @@ function executorWith(w: World, log: Logger, store: Store = w.store, registratio
     log,
     convert: { phoneCountry: "IL" },
     registrationApply,
+    referralApply,
   });
 }
 
@@ -323,11 +331,11 @@ describe("registration: recognized only by what is written", () => {
     ["operation עדכון", { op: "עדכון" as const }],
     ["a target board label", { board: "בוגרים" }],
     ["a column id instead of __new_record__", { tech: "first_name" }],
-  ])("%s under בוגר שלא זוהה stays UNMATCHED_GRADUATE with no writes", async (_n, over) => {
+  ])("%s under בוגר שלא זוהה stays UNMATCHED_GRADUATE with no writes but the staff reason", async (_n, over) => {
     const w = regWorld();
     const s = regSub(w, over);
     expect(await w.exec.process(s)).toMatchObject({ status: "manual_review", code: "UNMATCHED_GRADUATE" });
-    expect(w.fake.mutations).toHaveLength(0);
+    expect(onlyReasonWritten(w)).toBe(true);
   });
 
   it("the label בקשת זיהוי (once added on the board) is accepted too", async () => {
@@ -396,15 +404,15 @@ describe("switch REGISTRATION_APPLY", () => {
     expect(w.fake.mutations).toHaveLength(0);
   });
 
-  it("off: an unmatched request with an old-style id stays UNMATCHED_GRADUATE, no writes", async () => {
+  it("off: an unmatched request with an old-style id stays UNMATCHED_GRADUATE, no writes but the staff reason", async () => {
     const w = regWorld({ registrationApply: false, parent: { ext_req_id: "REQ-AB12CD34" } });
     const s = regSub(w, { changeId: "CHG-REQ-AB12CD34-001" });
     expect(await w.exec.process(s)).toMatchObject({ status: "manual_review", code: "UNMATCHED_GRADUATE" });
-    expect(w.fake.mutations).toHaveLength(0);
+    expect(onlyReasonWritten(w)).toBe(true);
   });
 
-  it("off: a REF- referral is ignored as before", async () => {
-    const w = world({ registrationApply: false });
+  it("REFERRAL_APPLY off: a REF- referral is ignored as before", async () => {
+    const w = world({ referralApply: false });
     w.fake.items.get(PARENT)!.columns.ext_req_id!.text = "REF-ABCDEF01234567";
     const s = addSub(w, { board: "הפניות בוגרים", op: "הוספה", field: "__new_record__", newValue: JSON.stringify({ schemaVersion: 1, fields: { ref_first: "שני" } }), changeId: "CHG-REF-ABCDEF01234567-001" });
     expect(await w.exec.process(s)).toMatchObject({ status: "ignored", reason: "invalid_change_id" });
@@ -419,6 +427,164 @@ describe("switch REGISTRATION_APPLY", () => {
     expect(loadConfig({ ...base, REGISTRATION_APPLY: "false" }).REGISTRATION_APPLY).toBe(false);
     expect(loadConfig({ ...base, REGISTRATION_APPLY: "FALSE" }).REGISTRATION_APPLY).toBe(false);
     expect(() => loadConfig({ ...base, REGISTRATION_APPLY: "no" })).toThrow(/REGISTRATION_APPLY/);
+  });
+});
+
+/** A second registration request (own parent and subitem), approved after the first. */
+function secondRegistration(w: World, id: string, email: string): string {
+  const ext = "REQ-U-FFFFFFFFFFFFFF";
+  w.fake.add(PARENT_BOARD_ID, "102", {
+    req_type: "בוגר שלא זוהה",
+    alumni_id: "",
+    id_entered: id,
+    alumni_name: NAME,
+    ext_req_id: ext,
+    req_status: "ממתין לטיפול",
+    color_mm9085gm: "טרם הוחל",
+  });
+  return addSub(w, {
+    board: "",
+    op: "הוספה",
+    tech: "__new_record__",
+    json: { schemaVersion: 1, operation: "create", fields: { ...FIELDS, id_entered: id, email_main: email } },
+    changeId: `CHG-${ext}-001`,
+    parent: "102",
+  });
+}
+
+describe("registration: back-to-back duplicates while monday's search lags", () => {
+  it("same ID: the second registration fails, one graduate", async () => {
+    const w = regWorld();
+    w.fake.searchLag = true;
+    expect(await w.exec.process(regSub(w))).toMatchObject({ status: "applied" });
+    const s2 = secondRegistration(w, ID, "other.person@example.com");
+    expect(await w.exec.process(s2)).toMatchObject({ status: "failed", code: "GRADUATE_ALREADY_EXISTS" });
+    expect(creates(w, BOARDS.alumni.id)).toHaveLength(1);
+    expect(creates(w, BOARDS.education.id)).toHaveLength(1);
+    expect(sync(w, s2)).toBe("נכשל");
+  });
+
+  it("same email with another ID: the second registration fails", async () => {
+    const w = regWorld();
+    w.fake.searchLag = true;
+    expect(await w.exec.process(regSub(w))).toMatchObject({ status: "applied" });
+    const s2 = secondRegistration(w, "314159260", EMAIL.toUpperCase());
+    expect(await w.exec.process(s2)).toMatchObject({ status: "failed", code: "EMAIL_IN_USE" });
+    expect(creates(w, BOARDS.alumni.id)).toHaveLength(1);
+  });
+
+  it.each(["deleted", "archived"])("a stored record that was %s does not block", async (how) => {
+    const w = regWorld();
+    w.fake.searchLag = true;
+    await w.exec.process(regSub(w));
+    const first = creates(w, BOARDS.alumni.id)[0]!.args.id as string;
+    if (how === "deleted") w.fake.items.delete(first);
+    else w.fake.items.get(first)!.state = "archived";
+    const s2 = secondRegistration(w, ID, EMAIL);
+    expect(await w.exec.process(s2)).toMatchObject({ status: "applied" });
+    expect(creates(w, BOARDS.alumni.id)).toHaveLength(2);
+  });
+
+  it("the email is locked while another registration with it runs", async () => {
+    const w = regWorld();
+    const other = "CHG-REQ-U-AAAAAAAAAAAAAA-001";
+    w.store.claim(other, "999", null); // a registration in progress (valid lease)
+    expect(w.store.acquireLock(`email:${registrationEmailKey(EMAIL)}`, other)).toBe(true);
+    const s2 = secondRegistration(w, "314159260", EMAIL);
+    await expect(w.exec.process(s2)).rejects.toThrow("TARGET_BUSY");
+    expect(w.fake.targetMutations()).toHaveLength(0);
+  });
+});
+
+describe("fail closed when a search returns no board/page", () => {
+  const client = (bodies: unknown[]) => {
+    let n = 0;
+    const f = (async () => new Response(JSON.stringify(bodies[Math.min(n++, bodies.length - 1)]), { status: 200 })) as unknown as typeof fetch;
+    return new MondayClient({ token: "t".repeat(20), apiVersion: "2025-10", fetchImpl: f, sleep: async () => {}, readRetries: 0 });
+  };
+  const item = { id: 1, name: "n", state: "active", board: { id: 5 }, column_values: [] };
+
+  it("email search (items_page): no board, no page, page without items → throws", async () => {
+    for (const data of [{ boards: [] }, { boards: [{ items_page: null }] }, { boards: [{ items_page: { cursor: null } }] }, null])
+      await expect(client([{ data }]).findItemsByText("5", "email_main", "a@b.co")).rejects.toBeInstanceOf(MondayIncompleteError);
+    // a later page missing
+    await expect(
+      client([{ data: { boards: [{ items_page: { cursor: "c1", items: [item] } }] } }, { data: { next_items_page: null } }]).findItemsByText("5", "email_main", "a@b.co"),
+    ).rejects.toBeInstanceOf(MondayIncompleteError);
+  });
+
+  it("ID search (items_page_by_column_values): no page → throws; a normal answer still works", async () => {
+    await expect(client([{ data: { items_page_by_column_values: null } }]).findItemsByColumn("5", "national_id", "1")).rejects.toBeInstanceOf(MondayIncompleteError);
+    await expect(
+      client([{ data: { items_page_by_column_values: { cursor: "c1", items: [item] } } }, { data: {} }]).findItemsByColumn("5", "national_id", "1"),
+    ).rejects.toBeInstanceOf(MondayIncompleteError);
+    const ok = await client([{ data: { items_page_by_column_values: { cursor: null, items: [item] } } }]).findItemsByColumn("5", "national_id", "1");
+    expect(ok.map((i) => i.id)).toEqual(["1"]);
+    const empty = await client([{ data: { boards: [{ items_page: { cursor: null, items: [] } }] } }]).findItemsByText("5", "email_main", "a@b.co");
+    expect(empty).toEqual([]);
+  });
+
+  it.each(["findItemsByText", "findItemsByColumn"] as const)("%s incomplete: the change fails, nothing created", async (method) => {
+    const w = regWorld();
+    w.fake[method] = async () => {
+      throw new MondayIncompleteError("search returned no board/page");
+    };
+    const s = regSub(w);
+    expect(await w.exec.process(s)).toMatchObject({ status: "failed", code: "MONDAY_SEARCH_INCOMPLETE" });
+    expect(w.fake.targetMutations()).toHaveLength(0);
+    expect(sync(w, s)).toBe("נכשל");
+  });
+
+  it("incomplete search while reconciling a lost create → manual review, no second record", async () => {
+    const w = regWorld();
+    const s = regSub(w);
+    const search = w.fake.findItemsByColumn.bind(w.fake);
+    let broken = false;
+    w.fake.findItemsByColumn = async (...a) => {
+      if (broken) throw new MondayIncompleteError("search returned no board/page");
+      return search(...a);
+    };
+    w.fake.hooks.after = (kind) => {
+      if (kind === "create") {
+        w.fake.hooks.after = undefined;
+        broken = true;
+        throw lost();
+      }
+    };
+    expect(await w.exec.process(s)).toMatchObject({ status: "manual_review", code: "MONDAY_SEARCH_INCOMPLETE" });
+    expect(creates(w, BOARDS.alumni.id)).toHaveLength(1);
+  });
+});
+
+describe("switches alone", () => {
+  it("REGISTRATION_APPLY on, REFERRAL_APPLY off: registration applied, REF- ignored", async () => {
+    const w = world({ reqType: "בוגר שלא זוהה", referralApply: false });
+    expect(changeIdPattern({ registration: true, referral: false }).test("CHG-REF-ABCDEF01234567-001")).toBe(false);
+    const r = regWorld();
+    const ex = executorWith(r, createLogger("error", () => {}), r.store, true, false);
+    expect(await ex.process(regSub(r))).toMatchObject({ status: "applied" });
+    w.fake.items.get(PARENT)!.columns.ext_req_id!.text = "REF-ABCDEF01234567";
+    w.fake.items.get(PARENT)!.columns.req_type!.text = "עדכון בוגר קיים";
+    const ref = addSub(w, { board: "הפניות בוגרים", op: "הוספה", field: "__new_record__", newValue: JSON.stringify({ schemaVersion: 1, fields: { ref_first: "שני" } }), changeId: "CHG-REF-ABCDEF01234567-001" });
+    expect(await w.exec.process(ref)).toMatchObject({ status: "ignored", reason: "invalid_change_id" });
+  });
+
+  it("REGISTRATION_APPLY off, REFERRAL_APPLY on: REF- applied, registration ignored", async () => {
+    const w = world({ registrationApply: false });
+    w.fake.items.get(PARENT)!.columns.ext_req_id!.text = "REF-ABCDEF01234567";
+    const ref = addSub(w, { board: "הפניות בוגרים", op: "הוספה", field: "__new_record__", newValue: JSON.stringify({ schemaVersion: 1, fields: { ref_first: "שני", ref_last: "כהן" } }), changeId: "CHG-REF-ABCDEF01234567-001" });
+    expect(await w.exec.process(ref)).toMatchObject({ status: "applied" });
+    const r = regWorld({ registrationApply: false });
+    expect(await r.exec.process(regSub(r))).toMatchObject({ status: "ignored", reason: "invalid_change_id" });
+    expect(r.fake.mutations).toHaveLength(0);
+  });
+
+  it("config: REFERRAL_APPLY on by default, \"false\" turns it off", () => {
+    const base = { MONDAY_API_TOKEN: "x".repeat(20) };
+    expect(loadConfig(base).REFERRAL_APPLY).toBe(true);
+    expect(loadConfig({ ...base, REFERRAL_APPLY: "false" }).REFERRAL_APPLY).toBe(false);
+    expect(loadConfig({ ...base, REFERRAL_APPLY: "false" }).REGISTRATION_APPLY).toBe(true);
+    expect(() => loadConfig({ ...base, REFERRAL_APPLY: "off" })).toThrow(/REFERRAL_APPLY/);
   });
 });
 

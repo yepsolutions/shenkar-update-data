@@ -2,6 +2,13 @@ import { z } from "zod";
 
 const emptyToUndef = (v: unknown) => (v === "" ? undefined : v);
 
+/** Boolean switch: unset or empty = on; "true"/"false" in any case; anything else is refused. */
+const onByDefault = () =>
+  z.preprocess(
+    (v) => (v === undefined || v === "" ? undefined : String(v).trim().toLowerCase()),
+    z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
+  );
+
 const schema = z.object({
   MONDAY_API_TOKEN: z.string().min(10),
   MONDAY_API_VERSION: z.preprocess(emptyToUndef, z.string().default("2025-10")),
@@ -19,10 +26,14 @@ const schema = z.object({
    * Switch, on by default: approving an unrecognized graduate's registration creates the Alumni and Education records.
    * "false" = previous behaviour exactly (registration left for manual review, old change-id pattern only).
    */
-  REGISTRATION_APPLY: z.preprocess(
-    (v) => (v === undefined || v === "" ? undefined : String(v).trim().toLowerCase()),
-    z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
-  ),
+  REGISTRATION_APPLY: onByDefault(),
+  /** Switch, on by default: portal referral requests (CHG-REF-…) are applied. "false" = previous behaviour (ignored). */
+  REFERRAL_APPLY: onByDefault(),
+  /**
+   * Switch, on by default: a failed (נכשל) or manual-review change gets a short Hebrew reason in the subitem's
+   * "סיבת דחייה" column (text_mm903ne6), cleared again on success. "false" = nothing written there, as before.
+   */
+  FAILURE_REASON_WRITE: onByDefault(),
 });
 
 export type Config = z.infer<typeof schema>;

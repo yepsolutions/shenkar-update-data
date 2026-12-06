@@ -6,7 +6,10 @@
  * zeros), or any Alumni record carries the email in email_main / email_extra (exact, case-insensitive). Exception, so a
  * retry is safe even without the local state: the record whose id this backend already wrote into the subitem's
  * text_mm90g839 is this registration's own record and is adopted.
+ * monday's search can lag seconds behind a new item, so the Alumni records created by registrations are also kept in a
+ * local list (hashed ID and email → record id); each hit there is read directly and blocks while it is active.
  */
+import { createHash } from "node:crypto";
 import type { MItem, MondayApi } from "../domain";
 import { ValidationError } from "../errors";
 import { BOARDS, type BoardSpec } from "../mapping/boards";
@@ -32,6 +35,9 @@ export interface CreateStep {
 
 export interface RegistrationPlan {
   nationalId: string;
+  /** Keys of the local registrations list and of the email lock (hashes; no plaintext at rest). */
+  idKey: string;
+  emailKey: string;
   /** This registration's own Alumni record (id in text_mm90g839, verified): the Alumni part is already done. */
   adoptedAlumniId?: string;
   alumni: CreateStep;
@@ -92,6 +98,27 @@ export async function findAlumniById(api: MondayApi, nationalId: string): Promis
 }
 
 const normalizeEmail = (s: string) => s.trim().toLowerCase();
+
+/** Hash keys for the local registrations list and the email lock: the 9-digit ID, the normalized email. */
+const keyOf = (kind: "id" | "email", value: string) => createHash("sha256").update(`registration\u0000${kind}\u0000${value}`).digest("hex");
+export const registrationIdKey = (nationalId: string) => keyOf("id", nationalId);
+export const registrationEmailKey = (email: string) => keyOf("email", normalizeEmail(email));
+
+/** Look-up in the local list of Alumni records created by registrations (Store.registeredRecords). */
+export type RegisteredLookup = (idKey: string, emailKey: string) => { byId: string[]; byEmail: string[] };
+
+/**
+ * Of the record ids from the local list: those that still exist, are active and are on the Alumni board. Each is read
+ * directly (no search, so no lag). A deleted or archived record is ignored.
+ */
+async function activeAlumniAmong(api: MondayApi, ids: string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const id of ids) {
+    const item = await api.getItem(id);
+    if (item && item.state === "active" && item.boardId === BOARDS.alumni.id) out.push(item.id);
+  }
+  return out;
+}
 
 function emailsOf(item: MItem, column: string): string[] {
   const col = item.columns[column];
@@ -187,7 +214,11 @@ async function buildCreate(
   };
 }
 
-export async function buildRegistrationPlan(req: ChangeRequest, deps: PlanDeps): Promise<RegistrationPlan> {
+export async function buildRegistrationPlan(
+  req: ChangeRequest,
+  deps: PlanDeps,
+  registered?: RegisteredLookup,
+): Promise<RegistrationPlan> {
   if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
   const alumni = BOARDS.alumni;
   const education = BOARDS.education;
@@ -208,9 +239,23 @@ export async function buildRegistrationPlan(req: ChangeRequest, deps: PlanDeps):
   const educationStep = await buildCreate(deps, education, educationFields(f), req.nationalId, name, true);
 
   const own = await ownAlumniRecord(deps.api, req);
+  const idKey = registrationIdKey(req.nationalId);
+  const emailKey = registrationEmailKey(f.email_main);
+  const local = registered?.(idKey, emailKey) ?? { byId: [], byEmail: [] };
+  const others = (ids: string[]) => ids.filter((id) => id !== own);
+
   if ((await findAlumniById(deps.api, req.nationalId)).some((i) => i.id !== own))
     throw new ValidationError("GRADUATE_ALREADY_EXISTS");
+  if ((await activeAlumniAmong(deps.api, others(local.byId))).length) throw new ValidationError("GRADUATE_ALREADY_EXISTS");
   if ((await findAlumniByEmail(deps.api, f.email_main)).some((i) => i.id !== own)) throw new ValidationError("EMAIL_IN_USE");
+  if ((await activeAlumniAmong(deps.api, others(local.byEmail))).length) throw new ValidationError("EMAIL_IN_USE");
 
-  return { nationalId: req.nationalId, adoptedAlumniId: own, alumni: alumniStep, education: educationStep };
+  return {
+    nationalId: req.nationalId,
+    idKey,
+    emailKey,
+    adoptedAlumniId: own,
+    alumni: alumniStep,
+    education: educationStep,
+  };
 }

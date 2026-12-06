@@ -32,6 +32,8 @@ export const SUB_COLS = {
   changeId: "text_mm90t835",
   sync: "color_mm90k1tq",
   targetRecordId: "text_mm90g839",
+  /** "סיבת דחייה": staff's rejection reason; this backend writes a failure reason there (FAILURE_REASON_WRITE). */
+  failureReason: "text_mm903ne6",
 } as const;
 
 export const LABELS = {

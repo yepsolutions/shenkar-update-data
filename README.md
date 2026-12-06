@@ -26,11 +26,11 @@ monday ──webhook──▶ POST /handle-approval ──▶ durable job queue 
 4. Column must be in the board's writable allow-list (identity/system columns excluded), its live type must match, labels must exist (no label auto-creation).
 5. **Last executed approval wins.** `existingValue` / `existingFields` are historical information, never preconditions: a changed current value does not reject an approved change. Instead, changes touching the same graduate on the same board run strictly one at a time (durable per-target lock in SQLite; a busy change is deferred and retried, not failed).
 6. Ambiguity (duplicate graduate, missing owner, wrong board…) ⇒ stop.
-* Delete = `archive_item` only, on Education/Career/Community; **never** the Alumni board, never Referrals. Unmatched-graduate requests are left for manual review with no writes, except an unrecognized graduate's registration when `REGISTRATION_APPLY` is on (see below).
+* Delete = `archive_item` only, on Education/Career/Community; **never** the Alumni board, never Referrals. Unmatched-graduate requests are left for manual review with no writes (other than the staff reason, see "Failure reason"), except an unrecognized graduate's registration when `REGISTRATION_APPLY` is on (see below).
 
 ### Idempotency / crash handling
-Key = `CHG-REQ-…-NNN` (with `REGISTRATION_APPLY` on also `CHG-REQ-U-<14 hex>-NNN` for registrations and
-`CHG-REF-<14 hex>-NNN` for the portal's referrals; other ids are ignored). Per change: `processing(validating → mutating → mutated) → applied | failed | manual_review`.
+Key = `CHG-REQ-…-NNN` (with `REGISTRATION_APPLY` on also `CHG-REQ-U-<14 hex>-NNN` for registrations; with
+`REFERRAL_APPLY` on also `CHG-REF-<14 hex>-NNN` for the portal's referrals; other ids are ignored). Per change: `processing(validating → mutating → mutated) → applied | failed | manual_review`.
 The plan (ids + hashes of values, no plaintext) is persisted **before** the mutation. After a crash or an ambiguous
 response the executor **reconciles from monday's state** (update: value equals before/after; archive: item state;
 create: new item for that graduate not in the pre-mutation baseline whose fields match) and only re-mutates when the
@@ -72,7 +72,7 @@ The portal sends a graduate it could not identify as a request with parent `req_
 `id_entered` (`alumni_id` empty), `ext_req_id` = `REQ-U-<14 hex>`, and one subitem: operation `הוספה`, target label empty
 (or `בקשת זיהוי` once that label exists), `text_mm94m751` = `__new_record__`, JSON `fields` = `first_name`, `last_name`,
 `mobile`, `email_main`, `department_estimate`, `graduation_year_estimate`, `note`, `id_entered`. Only exactly this shape
-is a registration; anything else under that request type stays `UNMATCHED_GRADUATE` (manual review, no writes).
+is a registration; anything else under that request type stays `UNMATCHED_GRADUATE` (manual review, no writes except the staff reason).
 
 One approval of that subitem (code in `src/execution/registration.ts`, executor steps in `executor.ts`):
 1. Checks: `id_entered` is 9 digits with a valid check digit (the portal's rule) and equals the JSON's `id_entered`;
@@ -81,6 +81,13 @@ One approval of that subitem (code in `src/execution/registration.ts`, executor 
    any Alumni record with the email in `email_main` or `email_extra` (exact, case-insensitive; `contains_text` search then an
    exact check, as the portal's login match) ⇒ `EMAIL_IN_USE`. Sync `נכשל`, nothing created. Exception: the record whose
    id is already in the subitem's `text_mm90g839` is this registration's own record and is adopted (read directly, not searched).
+   Only active records count; archived ones never block. Because monday's search can lag seconds behind a new item, every
+   Alumni record a registration creates or adopts is also kept in a local SQLite table (hashes of the 9-digit ID and of the
+   normalized email → record id). Each hit there is read directly: active on the Alumni board ⇒ the same two failures;
+   deleted or archived ⇒ ignored. A registration also locks its email (hashed) besides the ID. The table is lost with the
+   local state; that only reopens the seconds-long window.
+   If a search answers without the board or page, the change fails (`MONDAY_SEARCH_INCOMPLETE`, nothing created; during
+   a reconcile it goes to manual review) instead of reading it as "no match".
 3. Alumni record (board `5107220847`): name = parent `alumni_name`; `national_id`, `first_name`, `last_name`, `mobile`,
    `email_main`. Nothing else. Its id is recorded in SQLite and then written to `text_mm90g839` right away.
 4. Education record (board `5107220873`): `alumni_id` = the ID, `institution` = `שנקר. הנדסה. עיצוב. אמנות`; a listed
@@ -97,10 +104,26 @@ for ordinary creates. `REGISTRATION_APPLY=false` restores the previous behaviour
 Limits: monday's search can lag behind a just-created item. If a create's answer is lost and the search does not show the
 new record yet, the change ends `MUTATION_FAILED_NOT_APPLIED`; approving again then stops with `GRADUATE_ALREADY_EXISTS`
 (no second record) and needs a person to link the subitem (`text_mm90g839`) to the record. `mobile` must be digits with
-optional `+`, spaces, `-`, `(`, `)` (7–15 digits), otherwise `INVALID_VALUE_INVALID_PHONE`; the portal does not check it.
+optional `+`, spaces, `-`, `(`, `)` (7–15 digits), otherwise `INVALID_VALUE_INVALID_PHONE`; the portal's registration
+form checks the phone with the same rule (`registrationChecks.ts`, `isValidPhone`).
+
+## Portal referrals (`REFERRAL_APPLY`, on by default)
+The portal's standalone referral requests have `ext_req_id` = `REF-<14 hex>` (a known graduate, `req_type` = `עדכון בוגר
+קיים`). With `REFERRAL_APPLY` on their `CHG-REF-…` subitems are applied like any referral create; `false` = previous
+behaviour (ignored as an invalid change id). Independent of `REGISTRATION_APPLY`; both `false` = the old behaviour exactly.
 
 ## Sync / parent status
 Subitem `color_mm90k1tq`: `בתהליך` → `בוצע` / `נכשל`.
+
+**Failure reason for staff (`FAILURE_REASON_WRITE`, on by default).** When a change ends `נכשל`, or in manual review (also
+`UNMATCHED_GRADUATE`, whose sync column is left alone), a short Hebrew reason with what to do is written to the subitem
+column `סיבת דחייה` (`text_mm903ne6`, read by the approval app). Texts are in `src/mapping/failureReasons.ts`: one per code
+(a test scans the source so every code has one), families for `INVALID_VALUE_…` and `MONDAY_REJECTED_…`, and a fallback
+`שגיאה טכנית בהחלת השינוי. קוד לבירור: [CODE]`. Every text ends with the code in brackets and contains no personal value.
+It is written only while the decision is `מאושר`, so a reviewer's rejection reason is never overwritten; after a later
+success the column is cleared, but only if it holds a text this backend wrote (ends with `[CODE]`). The write is best
+effort and never changes the outcome. `TARGET_BUSY` is not a failure (the change waits and runs later), so it never shows.
+`FAILURE_REASON_WRITE=false` = nothing is written to that column, as before.
 
 Parent application status `color_mm9085gm` combines each subitem's decision (`color_mm90s5mz`) and sync status (`color_mm90k1tq`), read from monday.
 **A rejected subitem is marked `בוצע`** (nothing is executed for it) by the parent recalculation, which also backfills older rejected
@@ -124,8 +147,8 @@ until no newer request arrived, so a stale calculation can never be the last wri
 result: the parent stays dirty and the worker's periodic sweep retries it.
 
 ## Environment
-See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switch `REGISTRATION_APPLY` (on when unset or empty; `false` turns
-registration applying off; any other value is refused at start-up). `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
+See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switches `REGISTRATION_APPLY`, `REFERRAL_APPLY` and `FAILURE_REASON_WRITE`
+(each on when unset or empty; `false` turns it off; any other value is refused at start-up). `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
 
 ## Local development
 ```bash

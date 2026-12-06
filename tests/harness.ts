@@ -18,7 +18,9 @@ export interface World {
   clock: { t: number };
 }
 
-export function world(opts: { reqType?: string; registrationApply?: boolean } = {}): World {
+export function world(
+  opts: { reqType?: string; registrationApply?: boolean; referralApply?: boolean; failureReasonWrite?: boolean } = {},
+): World {
   const fake = new FakeMonday();
   const clock = { t: 1_000_000 };
   const store = new Store(":memory:", () => clock.t, 60_000, 5);
@@ -29,6 +31,8 @@ export function world(opts: { reqType?: string; registrationApply?: boolean } = 
     log: silentLogger,
     convert: { phoneCountry: "IL" },
     registrationApply: opts.registrationApply,
+    referralApply: opts.referralApply,
+    failureReasonWrite: opts.failureReasonWrite,
   });
   const worker = new Worker(store, exec, silentLogger, 1000, 3);
   fake.add(PARENT_BOARD_ID, PARENT, {
@@ -61,6 +65,8 @@ export interface SubSpec {
   decision?: string;
   sync?: string;
   changeId?: string;
+  /** Parent item id (default PARENT). */
+  parent?: string;
   /** Hebrew display columns; the backend must never read them. */
   display?: { field?: string; existing?: string; newValue?: string };
 }
@@ -110,7 +116,7 @@ export function addSub(w: World, s: SubSpec): string {
       color_mm90k1tq: s.sync ?? "טרם בוצע",
       text_mm90g839: s.target ?? null,
     },
-    { parentId: PARENT },
+    { parentId: s.parent ?? PARENT },
   );
   return id;
 }

@@ -231,7 +231,9 @@ describe("safety rules", () => {
     const w = world({ reqType: "בוגר שלא זוהה", registrationApply: false });
     const s = addSub(w, { board: "בקשת זיהוי", op: "הוספה", field: "__new_record__", newValue: "{}" });
     expect(await run(w, s)).toMatchObject({ status: "manual_review", code: "UNMATCHED_GRADUATE" });
-    expect(w.fake.mutations).toHaveLength(0);
+    // The only write is the staff reason (FAILURE_REASON_WRITE); no target, sync or parent write.
+    expect(w.fake.mutations.map((m) => Object.keys(m.args.values ?? {}))).toEqual([["text_mm903ne6"]]);
+    expect(w.fake.col(s, "text_mm903ne6")).toContain("[UNMATCHED_GRADUATE]");
   });
 
   it("rejects a change id that does not belong to the parent request", async () => {

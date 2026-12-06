@@ -4,6 +4,7 @@ import {
   LeaseLostError,
   ManualOnlyError,
   ManualReviewError,
+  MondayIncompleteError,
   MondayRejectedError,
   MondayTransientError,
   MondayUncertainError,
@@ -12,6 +13,7 @@ import {
 import type { Logger } from "../logger";
 import { BOARDS, LABELS, PARENT_BOARD_ID, PARENT_COLS, SUBITEM_BOARD_ID, SUB_COLS } from "../mapping/boards";
 import { comparableOfItem, type ConvertOpts } from "../mapping/convert";
+import { failureReasonText, isServiceReason } from "../mapping/failureReasons";
 import type { SchemaGuard } from "../monday/schema";
 import type { Store } from "../store/store";
 import { changeIdPattern, parseChange, type ChangeRequest } from "../validation/change";
@@ -21,6 +23,7 @@ import {
   buildRegistrationPlan,
   createIntentOf,
   isRegistrationIntent,
+  registrationEmailKey,
   registrationIntent,
   type CreateStep,
   type RegistrationIntent,
@@ -35,6 +38,10 @@ export interface ExecutorDeps {
   convert: ConvertOpts;
   /** REGISTRATION_APPLY switch; on unless exactly false (false = previous behaviour). */
   registrationApply?: boolean;
+  /** REFERRAL_APPLY switch (CHG-REF-… ids); on unless exactly false (false = previous behaviour). */
+  referralApply?: boolean;
+  /** FAILURE_REASON_WRITE switch; on unless exactly false (false = nothing written to the reason column). */
+  failureReasonWrite?: boolean;
 }
 
 export type Outcome =
@@ -51,6 +58,11 @@ export class Executor {
 
   private get registration(): boolean {
     return this.d.registrationApply !== false;
+  }
+
+  /** Both switches, as parseChange / changeIdPattern take them. */
+  private get switches() {
+    return { registration: this.registration, referral: this.d.referralApply !== false };
   }
 
   /** For an applied create: the id of its record if that record no longer exists/active on the expected board. */
@@ -100,6 +112,26 @@ export class Executor {
     }
   }
 
+  /**
+   * Best effort, never throws (FAILURE_REASON_WRITE): put the Hebrew failure reason into "סיבת דחייה", or clear a
+   * reason this backend wrote earlier (reason = null). Only while the subitem is approved: a staff member's rejection
+   * reason (decision נדחה) is never touched, and a clear never removes text that this backend did not write.
+   */
+  private async writeReasonQuiet(subitemId: string, code: string | null) {
+    if (this.d.failureReasonWrite === false) return;
+    try {
+      const sub = await this.d.api.getItem(subitemId);
+      if (!sub || sub.boardId !== SUBITEM_BOARD_ID || text(sub, SUB_COLS.decision) !== LABELS.approved) return;
+      const current = text(sub, SUB_COLS.failureReason);
+      const wanted = code === null ? "" : failureReasonText(code);
+      if (current === wanted) return;
+      if (code === null && !isServiceReason(current)) return;
+      await this.d.api.changeColumns(SUBITEM_BOARD_ID, subitemId, { [SUB_COLS.failureReason]: wanted });
+    } catch {
+      this.d.log.warn("failure_reason_write_failed", { subitemId });
+    }
+  }
+
   /** Never throws: a parent-status problem must not change or lose the subitem's execution result. */
   private async refreshParent(parentId: string | undefined) {
     try {
@@ -116,7 +148,7 @@ export class Executor {
     if (text(sub, SUB_COLS.decision) !== LABELS.approved) return { status: "ignored", reason: "not_approved" };
     if (expectedParentId && sub.parentId !== expectedParentId) return { status: "ignored", reason: "parent_mismatch" };
     const changeId = text(sub, SUB_COLS.changeId);
-    if (!changeIdPattern(this.registration).test(changeId)) {
+    if (!changeIdPattern(this.switches).test(changeId)) {
       log.warn("missing_or_invalid_change_id", { subitemId });
       return { status: "ignored", reason: "invalid_change_id" };
     }
@@ -173,7 +205,11 @@ export class Executor {
     let writeSync = true;
     if (e instanceof ValidationError) code = e.code;
     else if (e instanceof MondayRejectedError) code = "MONDAY_REJECTED_" + e.code;
-    else if (e instanceof ManualReviewError) {
+    else if (e instanceof MondayIncompleteError) {
+      // Fail closed: before any mutation the change simply fails; during a mutation the outcome cannot be verified.
+      code = e.code;
+      if (store.get(changeId)?.phase === "mutating") state = "manual_review";
+    } else if (e instanceof ManualReviewError) {
       state = "manual_review";
       code = e.code;
     } else if (e instanceof ManualOnlyError) {
@@ -201,8 +237,10 @@ export class Executor {
     if (writeSync) {
       // A change rejected while it was being processed is not a failure; the parent refresh marks it בוצע.
       if (code !== "NO_LONGER_APPROVED") await this.setSyncQuiet(subitemId, LABELS.syncFailed);
-      await this.refreshParent(parentId);
     }
+    // Reason for staff, also for manual-only cases (e.g. UNMATCHED_GRADUATE) whose sync column is left alone.
+    if (code !== "NO_LONGER_APPROVED") await this.writeReasonQuiet(subitemId, code);
+    if (writeSync) await this.refreshParent(parentId);
     return { status: state, changeId, code };
   }
 
@@ -214,7 +252,7 @@ export class Executor {
     if (!sub.parentId) throw new ValidationError("PARENT_MISSING");
     const parent = await api.getItem(sub.parentId);
     if (!parent || parent.boardId !== PARENT_BOARD_ID) throw new ValidationError("PARENT_NOT_FOUND");
-    return { sub, req: parseChange(sub, parent, { registration: this.registration }) };
+    return { sub, req: parseChange(sub, parent, this.switches) };
   }
 
   private async run(
@@ -328,14 +366,16 @@ export class Executor {
 
   private async runRegistration(changeId: string, owner: string, subitemId: string, req: ChangeRequest): Promise<Outcome> {
     const { store, log } = this.d;
-    // Same per-graduate locks as ordinary changes on these two boards.
-    for (const boardId of [BOARDS.alumni.id, BOARDS.education.id]) {
-      if (!store.acquireLock(`${boardId}:${req.nationalId}`, changeId)) {
+    // Same per-graduate locks as ordinary changes on these two boards, plus one on the email (hashed) so two
+    // registrations with the same email never run at the same time.
+    const emailLock = req.op === "register" ? `email:${registrationEmailKey(req.fields.email_main)}` : "";
+    for (const key of [`${BOARDS.alumni.id}:${req.nationalId}`, `${BOARDS.education.id}:${req.nationalId}`, emailLock]) {
+      if (!store.acquireLock(key, changeId)) {
         log.info("target_busy", { changeId });
         throw new DeferredError("TARGET_BUSY");
       }
     }
-    const plan = await buildRegistrationPlan(req, this.d);
+    const plan = await buildRegistrationPlan(req, this.d, (idKey, emailKey) => store.registeredRecords(idKey, emailKey));
     store.renew(changeId, owner);
 
     await this.setSync(subitemId, LABELS.syncRunning);
@@ -362,6 +402,9 @@ export class Executor {
     alumniId: string,
   ): Promise<Outcome> {
     const { store, log } = this.d;
+    // Known locally at once, so a registration of the same person right after this one is stopped even while monday's
+    // search does not show the new record yet.
+    store.rememberRegistration(alumniId, plan.idKey, plan.emailKey);
     // Progress first in SQLite, then in monday: a retry adopts this Alumni record even without the local state.
     store.beginMutation(changeId, owner, registrationIntent(plan, "education", alumniId));
     await this.controlWrite(SUBITEM_BOARD_ID, subitemId, { [SUB_COLS.targetRecordId]: alumniId });
@@ -502,6 +545,8 @@ export class Executor {
     }
     store.finish(changeId, owner, "applied");
     log.info("change_applied", { changeId });
+    // An earlier failure reason must not stay on a change that is now done (best effort).
+    await this.writeReasonQuiet(subitemId, null);
     return { status: "applied", changeId };
   }
 }

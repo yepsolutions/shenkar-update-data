@@ -1,8 +1,8 @@
 import type { ColumnDef, ItemColumn, MItem, MondayApi } from "../domain";
-import { MondayRejectedError, MondayTransientError, MondayUncertainError } from "../errors";
+import { MondayIncompleteError, MondayRejectedError, MondayTransientError, MondayUncertainError } from "../errors";
 
 /** monday error codes meaning the mutation was refused before any change was made. */
-const DEFINITIVE = new Set([
+export const DEFINITIVE = new Set([
   "ColumnValueException",
   "InvalidColumnIdException",
   "InvalidBoardIdException",
@@ -18,7 +18,13 @@ const DEFINITIVE = new Set([
   "CorrectedValueException",
 ]);
 
-const ITEM_FRAGMENT = `id name state created_at board { id } parent_item { id } column_values { id type text value }`;
+/** A search page as monday must return it; anything else (board or page missing) throws instead of looking empty. */
+function searchPage(p: any): { cursor: string | null; items: any[] } {
+  if (!p || typeof p !== "object" || !Array.isArray(p.items)) throw new MondayIncompleteError("search returned no board/page");
+  return { cursor: typeof p.cursor === "string" && p.cursor ? p.cursor : null, items: p.items };
+}
+
+const ITEM_FRAGMENT =`id name state created_at board { id } parent_item { id } column_values { id type text value }`;
 
 export interface ClientOptions {
   token: string;
@@ -174,7 +180,7 @@ export class MondayClient implements MondayApi {
           : `query($b:ID!,$col:String!,$v:String!){ items_page_by_column_values(board_id:$b, limit:100, columns:[{column_id:$col, column_values:[$v]}]){ cursor items{ ${ITEM_FRAGMENT} } } }`,
         cursor ? { c: cursor } : { b: boardId, col: columnId, v: value },
       );
-      const p: any = cursor ? d.next_items_page : d.items_page_by_column_values;
+      const p = searchPage(cursor ? d?.next_items_page : d?.items_page_by_column_values);
       for (const raw of p.items) out.push(this.toItem(raw, boardId));
       cursor = p.cursor;
       if (!cursor) return out;
@@ -195,8 +201,8 @@ export class MondayClient implements MondayApi {
           ? { c: cursor }
           : { b: boardId, rules: [{ column_id: columnId, compare_value: [value], operator: "contains_text" }] },
       );
-      const p: any = cursor ? d.next_items_page : d.boards?.[0]?.items_page;
-      if (!p) return out;
+      // Fail closed: no board or no page back is never read as "no match".
+      const p = searchPage(cursor ? d?.next_items_page : d?.boards?.[0]?.items_page);
       for (const raw of p.items) out.push(this.toItem(raw, boardId));
       cursor = p.cursor;
       if (!cursor) return out;

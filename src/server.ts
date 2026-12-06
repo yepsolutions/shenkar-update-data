@@ -41,8 +41,11 @@ const executor = new Executor({
   log,
   convert: { phoneCountry: config.DEFAULT_PHONE_COUNTRY },
   registrationApply: config.REGISTRATION_APPLY,
+  referralApply: config.REFERRAL_APPLY,
+  failureReasonWrite: config.FAILURE_REASON_WRITE,
 });
 log.info("registration_apply", { enabled: config.REGISTRATION_APPLY });
+log.info("referral_apply", { enabled: config.REFERRAL_APPLY });
 const worker = new Worker(store, executor, log);
 const app = createApp({ store, log, config, executor, kick: () => worker.kick(20_000) });
 

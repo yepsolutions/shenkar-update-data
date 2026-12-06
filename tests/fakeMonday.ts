@@ -25,6 +25,7 @@ export const SCHEMAS: Record<string, ColumnDef[]> = {
     { id: "text_mm90t835", type: "text" },
     { id: "color_mm90k1tq", type: "status", labels: L(["בתהליך", "בוצע", "נכשל", "טרם בוצע"]) },
     { id: "text_mm90g839", type: "text" },
+    { id: "text_mm903ne6", type: "text" },
   ],
   [BOARDS.alumni.id]: [
     { id: "national_id", type: "text" },
@@ -81,6 +82,10 @@ export class FakeMonday implements MondayApi {
   mutations: Array<{ kind: string; args: any }> = [];
   hooks: Hooks = {};
   schemas = structuredClone(SCHEMAS);
+  /** Search lag: when on, items created from now on are not returned by the searches (getItem still reads them). */
+  searchLag = false;
+  hiddenFromSearch = new Set<string>();
+  private searchable = (i: MItem) => !this.hiddenFromSearch.has(i.id);
 
   private colDef(boardId: string, col: string) {
     return this.schemas[boardId]?.find((c) => c.id === col);
@@ -109,6 +114,7 @@ export class FakeMonday implements MondayApi {
     // monday matching is loose; emulate by returning trimmed/numeric-equal matches so callers must re-check.
     return [...this.items.values()]
       .filter((i) => i.boardId === boardId && i.state === "active" && (i.columns[columnId]?.text ?? "").includes(value.replace(/^0+/, "")))
+      .filter(this.searchable)
       .map((i) => structuredClone(i));
   }
   async findItemsByText(boardId: string, columnId: string, value: string) {
@@ -116,6 +122,7 @@ export class FakeMonday implements MondayApi {
     const want = value.toLowerCase();
     return [...this.items.values()]
       .filter((i) => i.boardId === boardId && i.state === "active" && (i.columns[columnId]?.text ?? "").toLowerCase().includes(want))
+      .filter(this.searchable)
       .map((i) => structuredClone(i));
   }
   async listSubitems(parentId: string) {
@@ -181,6 +188,7 @@ export class FakeMonday implements MondayApi {
     const args = { boardId, name, values };
     this.hooks.before?.("create", args);
     const id = String(this.nextId++);
+    if (this.searchLag) this.hiddenFromSearch.add(id);
     const item = this.add(boardId, id, {}, { name });
     for (const [k, v] of Object.entries(values)) this.applyValue(boardId, item, k, v);
     this.mutations.push({ kind: "create", args: { ...args, id } });
