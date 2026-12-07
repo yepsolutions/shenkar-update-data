@@ -31,6 +31,20 @@ export function normPhone(s: string): string {
   return d;
 }
 
+/**
+ * The current ISO 3166-1 code for a two-letter region code. Intl also names withdrawn codes (FX, UK, SU, YU, ZR, HV, DY,
+ * TP), which would otherwise win for "France", "United Kingdom", …; the canonical region leads to the current code
+ * (same approach as the staff View: view-geo server/src/monday/columnValueCodec.ts). Null when it is not two letters.
+ */
+export function currentRegionCode(code: string): string | null {
+  try {
+    const region = new Intl.Locale(`und-${code}`).region ?? "";
+    return /^[A-Z]{2}$/.test(region) ? region : null;
+  } catch {
+    return null;
+  }
+}
+
 let countryMap: Map<string, string> | undefined;
 function countries(): Map<string, string> {
   if (countryMap) return countryMap;
@@ -39,12 +53,14 @@ function countries(): Map<string, string> {
   const en = new Intl.DisplayNames(["en"], { type: "region" });
   for (let a = 65; a <= 90; a++) {
     for (let b = 65; b <= 90; b++) {
-      const code = String.fromCharCode(a, b);
+      const raw = String.fromCharCode(a, b);
       try {
-        const h = he.of(code);
-        const e = en.of(code);
-        if (h && h !== code) m.set(normText(h), code);
-        if (e && e !== code) m.set(normText(e).toLowerCase(), code);
+        const h = he.of(raw);
+        const e = en.of(raw);
+        const code = currentRegionCode(raw);
+        if (!code) continue;
+        if (h && h !== raw) m.set(normText(h), code);
+        if (e && e !== raw) m.set(normText(e).toLowerCase(), code);
       } catch {
         /* not a region */
       }
@@ -54,13 +70,17 @@ function countries(): Map<string, string> {
   return m;
 }
 
+/** Copy of the name → code index (Hebrew names as written, English lowercased); for tests. */
+export const countryIndex = (): Map<string, string> => new Map(countries());
+
 export function resolveCountry(raw: string): { code: string; name: string } {
   const t = normText(raw);
   const m = countries();
   let code = m.get(t) ?? m.get(t.toLowerCase());
   if (!code && /^[A-Za-z]{2}$/.test(t)) {
-    const up = t.toUpperCase();
-    if ([...m.values()].includes(up)) code = up;
+    // A code given directly; a withdrawn one (e.g. "UK") leads to the current one ("GB").
+    const up = currentRegionCode(t.toUpperCase());
+    if (up && [...m.values()].includes(up)) code = up;
   }
   if (!code) throw new ConversionError("UNKNOWN_COUNTRY");
   return { code, name: new Intl.DisplayNames(["en"], { type: "region" }).of(code) ?? code };
