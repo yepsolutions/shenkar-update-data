@@ -1,7 +1,9 @@
 import express from "express";
 import { createApp } from "./app";
 import { loadConfig } from "./config";
+import { CompanySync } from "./execution/companySync";
 import { Executor } from "./execution/executor";
+import { COMPANIES } from "./mapping/boards";
 import { Worker } from "./execution/worker";
 import { createLogger } from "./logger";
 import { MondayClient } from "./monday/client";
@@ -34,6 +36,15 @@ function main(config: ReturnType<typeof loadConfig>): void {
 const log = createLogger(config.LOG_LEVEL);
 const store = new Store(config.DB_PATH, Date.now, config.LEASE_SECONDS * 1000, config.MAX_ATTEMPTS);
 const api = new MondayClient({ token: config.MONDAY_API_TOKEN, apiVersion: config.MONDAY_API_VERSION });
+// Companies board: its own client with a short timeout and one read retry (engineering judgment), so a slow companies
+// board can never hold up applying approvals for long.
+const companySync = config.COMPANY_BOARD_SYNC
+  ? new CompanySync(
+      new MondayClient({ token: config.MONDAY_API_TOKEN, apiVersion: config.MONDAY_API_VERSION, readRetries: 1, timeoutMs: 10_000 }),
+      COMPANIES,
+      log,
+    )
+  : undefined;
 const executor = new Executor({
   api,
   store,
@@ -43,8 +54,10 @@ const executor = new Executor({
   registrationApply: config.REGISTRATION_APPLY,
   referralApply: config.REFERRAL_APPLY,
   failureReasonWrite: config.FAILURE_REASON_WRITE,
+  companySync,
 });
 log.info("registration_apply", { enabled: config.REGISTRATION_APPLY });
+log.info("company_board_sync", { enabled: config.COMPANY_BOARD_SYNC, configured: companySync?.enabled ?? false });
 log.info("referral_apply", { enabled: config.REFERRAL_APPLY });
 const worker = new Worker(store, executor, log);
 const app = createApp({ store, log, config, executor, kick: () => worker.kick(20_000) });

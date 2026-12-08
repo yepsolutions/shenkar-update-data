@@ -34,6 +34,11 @@ const schema = z.object({
    * "סיבת דחייה" column (text_mm903ne6), cleared again on success. "false" = nothing written there, as before.
    */
   FAILURE_REASON_WRITE: onByDefault(),
+  /**
+   * Switch, on by default: after an approved career change that set a company is applied, the company name is added to
+   * the companies board (COMPANIES in mapping/boards.ts; nothing happens while its id is empty). "false" = as before.
+   */
+  COMPANY_BOARD_SYNC: onByDefault(),
 });
 
 export type Config = z.infer<typeof schema>;

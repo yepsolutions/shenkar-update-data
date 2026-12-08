@@ -208,6 +208,26 @@ export const BOARDS: Record<BoardKey, BoardSpec> = {
   },
 };
 
+/**
+ * Companies board (company-name suggestions): one item per company, item name = display name. Deliberately NOT in
+ * BOARDS, the SchemaGuard checks or REQUIRED_CONTROL_LABELS: it is a best-effort side list that never blocks or fails
+ * an approval. Empty id = the feature does nothing (COMPANY_BOARD_SYNC has no effect until the ids are filled in).
+ */
+export interface CompanyBoardSpec {
+  id: string;
+  keyColumn: string;
+  sourceColumn: string;
+}
+export const COMPANIES: Readonly<CompanyBoardSpec> = {
+  /** Board id ("חברות בוגרים"); empty = off. */
+  id: "5109637404",
+  /** Text column "מפתח השוואה" (companyKey of the name). */
+  keyColumn: "text_mm9vm037",
+  /** Text column "מקור" (written as text, so no label has to exist). */
+  sourceColumn: "text_mm9v77x1",
+};
+export const COMPANY_SOURCE_PORTAL = "פורטל";
+
 export const boardByLabel = (label: string): BoardSpec | undefined =>
   Object.values(BOARDS).find((b) => b.targetLabel === label);
 

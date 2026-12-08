@@ -1,3 +1,4 @@
+import type { CompanySync } from "../src/execution/companySync";
 import { Executor } from "../src/execution/executor";
 import { Worker } from "../src/execution/worker";
 import { silentLogger } from "../src/logger";
@@ -19,7 +20,13 @@ export interface World {
 }
 
 export function world(
-  opts: { reqType?: string; registrationApply?: boolean; referralApply?: boolean; failureReasonWrite?: boolean } = {},
+  opts: {
+    reqType?: string;
+    registrationApply?: boolean;
+    referralApply?: boolean;
+    failureReasonWrite?: boolean;
+    companySync?: (fake: FakeMonday) => CompanySync;
+  } = {},
 ): World {
   const fake = new FakeMonday();
   const clock = { t: 1_000_000 };
@@ -33,6 +40,7 @@ export function world(
     registrationApply: opts.registrationApply,
     referralApply: opts.referralApply,
     failureReasonWrite: opts.failureReasonWrite,
+    companySync: opts.companySync?.(fake),
   });
   const worker = new Worker(store, exec, silentLogger, 1000, 3);
   fake.add(PARENT_BOARD_ID, PARENT, {

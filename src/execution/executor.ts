@@ -17,6 +17,7 @@ import { failureReasonText, isServiceReason } from "../mapping/failureReasons";
 import type { SchemaGuard } from "../monday/schema";
 import type { Store } from "../store/store";
 import { changeIdPattern, parseChange, type ChangeRequest } from "../validation/change";
+import type { CompanySync } from "./companySync";
 import { ParentStatusSync } from "./parentStatus";
 import { buildPlan, intentOf, reconcile, type Intent, type Plan } from "./plan";
 import {
@@ -42,6 +43,8 @@ export interface ExecutorDeps {
   referralApply?: boolean;
   /** FAILURE_REASON_WRITE switch; on unless exactly false (false = nothing written to the reason column). */
   failureReasonWrite?: boolean;
+  /** COMPANY_BOARD_SYNC: set only when the switch is on; absent = previous behaviour (no companies board access). */
+  companySync?: CompanySync;
 }
 
 export type Outcome =
@@ -345,7 +348,10 @@ export class Executor {
       }
     }
     store.setMutated(changeId, owner, newId);
-    return this.finalize(changeId, owner, subitemId, newId);
+    const out = await this.finalize(changeId, owner, subitemId, newId);
+    // Applied (בוצע): add the company name to the companies board. Best effort, never throws.
+    if (this.d.companySync) await this.d.companySync.afterApplied(req);
+    return out;
   }
 
   // ---- registration of an unrecognized graduate (REGISTRATION_APPLY) ---------------------------------------------
