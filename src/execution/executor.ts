@@ -17,7 +17,7 @@ import { failureReasonText, isServiceReason } from "../mapping/failureReasons";
 import type { SchemaGuard } from "../monday/schema";
 import type { Store } from "../store/store";
 import { changeIdPattern, parseChange, type ChangeRequest } from "../validation/change";
-import type { CompanySync } from "./companySync";
+import type { CompanySync, RoleSync } from "./companySync";
 import { ParentStatusSync } from "./parentStatus";
 import { buildPlan, intentOf, reconcile, type Intent, type Plan } from "./plan";
 import {
@@ -55,6 +55,13 @@ export interface ExecutorDeps {
   registrationLinkEmptyEmail?: boolean;
   /** COMPANY_BOARD_SYNC: set only when the switch is on; absent = previous behaviour (no companies board access). */
   companySync?: CompanySync;
+  /** ROLE_BOARD_SYNC: set only when the switch is on; absent = previous behaviour (no roles board access). */
+  roleSync?: RoleSync;
+  /**
+   * REGISTRATION_DEPARTMENT_OTHER switch; on unless exactly false: a registration's unlisted department is written as
+   * department "אחר" + degree_free with the faculty empty. false = previous behaviour (faculty "אחר" + degree_free).
+   */
+  registrationDepartmentOther?: boolean;
 }
 
 export type Outcome =
@@ -373,6 +380,8 @@ export class Executor {
     const out = await this.finalize(changeId, owner, subitemId, newId);
     // Applied (בוצע): add the company name to the companies board. Best effort, never throws.
     if (this.d.companySync) await this.d.companySync.afterApplied(req);
+    // Applied (בוצע): add the job title to the roles board. Best effort, never throws.
+    if (this.d.roleSync) await this.d.roleSync.afterApplied(req);
     return out;
   }
 

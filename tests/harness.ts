@@ -1,4 +1,4 @@
-import type { CompanySync } from "../src/execution/companySync";
+import type { CompanySync, RoleSync } from "../src/execution/companySync";
 import { Executor } from "../src/execution/executor";
 import { Worker } from "../src/execution/worker";
 import { silentLogger } from "../src/logger";
@@ -27,6 +27,8 @@ export function world(
     referralApply?: boolean;
     failureReasonWrite?: boolean;
     companySync?: (fake: FakeMonday) => CompanySync;
+    roleSync?: (fake: FakeMonday) => RoleSync;
+    registrationDepartmentOther?: boolean;
   } = {},
 ): World {
   const fake = new FakeMonday();
@@ -43,6 +45,8 @@ export function world(
     referralApply: opts.referralApply,
     failureReasonWrite: opts.failureReasonWrite,
     companySync: opts.companySync?.(fake),
+    roleSync: opts.roleSync?.(fake),
+    registrationDepartmentOther: opts.registrationDepartmentOther,
   });
   const worker = new Worker(store, exec, silentLogger, 1000, 3);
   fake.add(PARENT_BOARD_ID, PARENT, {

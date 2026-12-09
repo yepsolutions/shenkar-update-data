@@ -92,8 +92,10 @@ One approval of that subitem (code in `src/execution/registration.ts`, executor 
    `email_main`. Nothing else. Its id is recorded in SQLite and then written to `text_mm90g839` right away.
 4. Education record (board `5107220873`): `alumni_id` = the ID, `institution` = `שנקר. הנדסה. עיצוב. אמנות`; a listed
    Shenkar department ⇒ its `faculty` and `department` (list copied from the portal's `taxonomies.json` into
-   `src/mapping/registration.ts`); otherwise `faculty` = `אחר` and the typed text in `degree_free`; `end_year` only for a
-   4-digit year; `degree_type` empty. An identical active record of that ID is adopted instead of created.
+   `src/mapping/registration.ts`); otherwise `department` = `אחר` (the label must exist on the board, else the change
+   fails before anything is created), the typed text in `degree_free` and no `faculty` (`REGISTRATION_DEPARTMENT_OTHER`,
+   on by default; `false` = the previous rule: `faculty` = `אחר` and the typed text in `degree_free`); `end_year` only for
+   a 4-digit year; `degree_type` empty. An identical active record of that ID is adopted instead of created.
 5. Parent `alumni_id` = the ID (`req_type` unchanged), then sync `בוצע` and `text_mm90g839` = the Alumni record id.
 
 If the Alumni record was created and the Education write failed, the subitem shows `נכשל`; approving it again adopts the
@@ -158,8 +160,13 @@ until no newer request arrived, so a stale calculation can never be the last wri
 result: the parent stays dirty and the worker's periodic sweep retries it.
 
 ## Environment
-See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switches `REGISTRATION_APPLY`, `REGISTRATION_LINK_EMPTY_EMAIL`, `REFERRAL_APPLY` and `FAILURE_REASON_WRITE`
-(each on when unset or empty; `false` turns it off; any other value is refused at start-up). `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
+See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switches `REGISTRATION_APPLY`, `REGISTRATION_LINK_EMPTY_EMAIL`, `REFERRAL_APPLY`, `FAILURE_REASON_WRITE`,
+`COMPANY_BOARD_SYNC`, `ROLE_BOARD_SYNC` and `REGISTRATION_DEPARTMENT_OTHER`
+(each on when unset or empty; `false` turns it off; any other value is refused at start-up).
+`COMPANY_BOARD_SYNC` / `ROLE_BOARD_SYNC`: after an approved career change that set a company / a job title is applied
+(`בוצע`), the name is added to the companies board (`COMPANIES`) / the roles board (`ROLES`, `5109765930`) in
+`src/mapping/boards.ts` when its comparison key (`companyKey` / `roleKey`) is not there yet, with source `פורטל`. Best
+effort: a failure there is only logged (no names) and never changes the approval. `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
 
 ## Local development
 ```bash

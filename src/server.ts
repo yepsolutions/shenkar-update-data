@@ -1,9 +1,9 @@
 import express from "express";
 import { createApp } from "./app";
 import { loadConfig } from "./config";
-import { CompanySync } from "./execution/companySync";
+import { CompanySync, RoleSync } from "./execution/companySync";
 import { Executor } from "./execution/executor";
-import { COMPANIES } from "./mapping/boards";
+import { COMPANIES, ROLES } from "./mapping/boards";
 import { Worker } from "./execution/worker";
 import { createLogger } from "./logger";
 import { MondayClient } from "./monday/client";
@@ -45,6 +45,14 @@ const companySync = config.COMPANY_BOARD_SYNC
       log,
     )
   : undefined;
+// Roles board: the same kind of separate short-timeout client (ROLE_BOARD_SYNC).
+const roleSync = config.ROLE_BOARD_SYNC
+  ? new RoleSync(
+      new MondayClient({ token: config.MONDAY_API_TOKEN, apiVersion: config.MONDAY_API_VERSION, readRetries: 1, timeoutMs: 10_000 }),
+      ROLES,
+      log,
+    )
+  : undefined;
 const executor = new Executor({
   api,
   store,
@@ -56,10 +64,14 @@ const executor = new Executor({
   referralApply: config.REFERRAL_APPLY,
   failureReasonWrite: config.FAILURE_REASON_WRITE,
   companySync,
+  roleSync,
+  registrationDepartmentOther: config.REGISTRATION_DEPARTMENT_OTHER,
 });
 log.info("registration_apply", { enabled: config.REGISTRATION_APPLY });
 log.info("registration_link_empty_email", { enabled: config.REGISTRATION_APPLY && config.REGISTRATION_LINK_EMPTY_EMAIL });
 log.info("company_board_sync", { enabled: config.COMPANY_BOARD_SYNC, configured: companySync?.enabled ?? false });
+log.info("role_board_sync", { enabled: config.ROLE_BOARD_SYNC, configured: roleSync?.enabled ?? false });
+log.info("registration_department_other", { enabled: config.REGISTRATION_APPLY && config.REGISTRATION_DEPARTMENT_OTHER });
 log.info("referral_apply", { enabled: config.REFERRAL_APPLY });
 const worker = new Worker(store, executor, log);
 const app = createApp({ store, log, config, executor, kick: () => worker.kick(20_000) });

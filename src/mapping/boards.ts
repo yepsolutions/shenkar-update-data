@@ -114,6 +114,9 @@ export const BOARDS: Record<BoardKey, BoardSpec> = {
       wants_contact: "status",
       mailing_consent: "status",
       no_work_declared: "checkbox",
+      /** "שם פרטי באנגלית" / "שם משפחה באנגלית" (optional English names, round 2). */
+      text_mm9m9k96: "text",
+      text_mm9md2ee: "text",
     },
     canCreate: false,
     canUpdate: true,
@@ -227,6 +230,20 @@ export const COMPANIES: Readonly<CompanyBoardSpec> = {
   sourceColumn: "text_mm9v77x1",
 };
 export const COMPANY_SOURCE_PORTAL = "פורטל";
+
+/**
+ * Roles board (job-title suggestions, ROLE_BOARD_SYNC): same structure and rules as COMPANIES, one item per role, item
+ * name = the role as written, key = roleKey of it. Also deliberately NOT in BOARDS, the SchemaGuard checks or the labels.
+ */
+export const ROLES: Readonly<CompanyBoardSpec> = {
+  /** Board id ("תפקידי בוגרים"); empty = off. */
+  id: "5109765930",
+  /** Text column "מפתח השוואה" (roleKey of the name). */
+  keyColumn: "text_mm9wb0kr",
+  /** Text column "מקור" (written as text). */
+  sourceColumn: "text_mm9w8zfh",
+};
+export const ROLE_SOURCE_PORTAL = "פורטל";
 
 export const boardByLabel = (label: string): BoardSpec | undefined =>
   Object.values(BOARDS).find((b) => b.targetLabel === label);

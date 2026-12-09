@@ -49,12 +49,18 @@ const onlyReasonWritten = (w: World) =>
 
 /** The harness world, turned into a registration request as the portal writes it. */
 function regWorld(
-  opts: { registrationApply?: boolean; registrationLinkEmptyEmail?: boolean; parent?: Record<string, string> } = {},
+  opts: {
+    registrationApply?: boolean;
+    registrationLinkEmptyEmail?: boolean;
+    registrationDepartmentOther?: boolean;
+    parent?: Record<string, string>;
+  } = {},
 ): World {
   const w = world({
     reqType: "בוגר שלא זוהה",
     registrationApply: opts.registrationApply,
     registrationLinkEmptyEmail: opts.registrationLinkEmptyEmail,
+    registrationDepartmentOther: opts.registrationDepartmentOther,
   });
   w.fake.add(PARENT_BOARD_ID, PARENT, {
     req_type: "בוגר שלא זוהה",
@@ -72,7 +78,11 @@ function regWorld(
   w.fake.schemas[BOARDS.alumni.id]!.push({ id: "last_name", type: "text" }, { id: "email_extra", type: "email" });
   w.fake.schemas[BOARDS.education.id]!.push(
     { id: "faculty", type: "dropdown", labels: [{ id: 1, label: "עיצוב" }, { id: 2, label: "הנדסה" }, { id: 3, label: "אחר" }] },
-    { id: "department", type: "dropdown", labels: [{ id: 1, label: "עיצוב תעשייתי" }, { id: 2, label: "הנדסת תוכנה" }] },
+    {
+      id: "department",
+      type: "dropdown",
+      labels: [{ id: 1, label: "עיצוב תעשייתי" }, { id: 2, label: "הנדסת תוכנה" }, { id: 3, label: "אחר" }],
+    },
     { id: "degree_free", type: "text" },
   );
   return w;
@@ -141,14 +151,45 @@ describe("registration: one approval creates the graduate", () => {
     expect(w.fake.targetMutations()).toHaveLength(2);
   });
 
-  it("a department that is not listed: faculty אחר and the typed text in degree_free", async () => {
+  it("a department that is not listed: department אחר, the typed text in degree_free, no faculty", async () => {
     const w = regWorld();
+    const s = regSub(w, { fields: { department_estimate: "עיצוב שיער" } });
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    const [e] = creates(w, BOARDS.education.id);
+    expect(Object.keys(e!.args.values).sort()).toEqual(["alumni_id", "degree_free", "department", "end_year", "institution"]);
+    expect(w.fake.col(e!.args.id, "department")).toBe("אחר");
+    expect(w.fake.col(e!.args.id, "degree_free")).toBe("עיצוב שיער");
+    expect(w.fake.col(e!.args.id, "faculty")).toBeNull();
+  });
+
+  it("REGISTRATION_DEPARTMENT_OTHER=false: a department that is not listed is faculty אחר + degree_free, as before", async () => {
+    const w = regWorld({ registrationDepartmentOther: false });
     const s = regSub(w, { fields: { department_estimate: "עיצוב שיער" } });
     expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
     const [e] = creates(w, BOARDS.education.id);
     expect(Object.keys(e!.args.values).sort()).toEqual(["alumni_id", "degree_free", "end_year", "faculty", "institution"]);
     expect(w.fake.col(e!.args.id, "faculty")).toBe("אחר");
     expect(w.fake.col(e!.args.id, "degree_free")).toBe("עיצוב שיער");
+  });
+
+  it("the department label אחר missing on the Education board: an unlisted department fails before anything is created", async () => {
+    const w = regWorld();
+    const dep = w.fake.schemas[BOARDS.education.id]!.find((c) => c.id === "department")!;
+    dep.labels = dep.labels!.filter((l) => l.label !== "אחר");
+    const s = regSub(w, { fields: { department_estimate: "עיצוב שיער" } });
+    expect(await w.exec.process(s)).toMatchObject({ status: "failed", code: "INVALID_VALUE_UNKNOWN_LABEL" });
+    expect(w.fake.targetMutations()).toHaveLength(0);
+    expect(sync(w, s)).toBe("נכשל");
+  });
+
+  it.each([true, false])("a listed department is written the same with the switch %s (guard)", async (on) => {
+    const w = regWorld({ registrationDepartmentOther: on });
+    const s = regSub(w);
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    const [e] = creates(w, BOARDS.education.id);
+    expect(Object.keys(e!.args.values).sort()).toEqual(["alumni_id", "department", "end_year", "faculty", "institution"]);
+    expect(w.fake.col(e!.args.id, "faculty")).toBe("עיצוב");
+    expect(w.fake.col(e!.args.id, "department")).toBe("עיצוב תעשייתי");
   });
 
   it.each([["", "empty"], ["בערך 2010", "not a 4-digit year"]])("no end_year when the year is %j (%s)", async (year) => {

@@ -6,8 +6,18 @@
 /** Education board `institution` label written for every registration. */
 export const SHENKAR_INSTITUTION = "שנקר. הנדסה. עיצוב. אמנות";
 
-/** Education board `faculty` label for a department that is not in the list (the portal's rule). */
+/**
+ * Education board `faculty` label "אחר": written for an unlisted department only with REGISTRATION_DEPARTMENT_OTHER=false
+ * (the previous rule). Legacy; never written otherwise.
+ */
 export const FACULTY_OTHER = "אחר";
+
+/**
+ * Education board `department` label for a department that is not in the list (shared spec 39, item 5): written with
+ * the typed name in `degree_free` and the faculty empty. The label must exist on the board; a missing label fails the
+ * change before anything is created (the normal label check).
+ */
+export const DEPARTMENT_OTHER = "אחר";
 
 /**
  * Shenkar departments by faculty. Copied from the portal: client/src/portal-lib/taxonomies.json, key DEPARTMENTS

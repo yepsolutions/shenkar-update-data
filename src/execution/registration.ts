@@ -14,7 +14,13 @@ import type { MItem, MondayApi } from "../domain";
 import { ValidationError } from "../errors";
 import { BOARDS, type BoardSpec } from "../mapping/boards";
 import { comparableOfItem, hashComparable } from "../mapping/convert";
-import { FACULTY_OTHER, SHENKAR_INSTITUTION, facultyOfDepartment, isValidIsraeliId } from "../mapping/registration";
+import {
+  DEPARTMENT_OTHER,
+  FACULTY_OTHER,
+  SHENKAR_INSTITUTION,
+  facultyOfDepartment,
+  isValidIsraeliId,
+} from "../mapping/registration";
 import type { ChangeRequest, RegistrationFields } from "../validation/change";
 import { convertField, type PlanDeps } from "./plan";
 
@@ -157,13 +163,23 @@ async function ownAlumniRecord(api: MondayApi, req: ChangeRequest): Promise<stri
   return item.id;
 }
 
-/** Education values from the estimates, with the portal's department rule (educationUsesFreeDegree). */
-export function educationFields(f: RegistrationFields): Record<string, string> {
+/**
+ * Education values from the estimates, with the portal's department rule (educationUsesFreeDegree).
+ * departmentOther (REGISTRATION_DEPARTMENT_OTHER, on unless exactly false): an unlisted department is written as
+ * department "אחר" + the typed text in degree_free, faculty empty (never faculty "אחר"); no department at all writes
+ * none of the three. false = previous behaviour: faculty "אחר" + degree_free.
+ */
+export function educationFields(f: RegistrationFields, departmentOther = true): Record<string, string> {
   const out: Record<string, string> = { institution: SHENKAR_INSTITUTION };
   const faculty = f.department_estimate ? facultyOfDepartment(f.department_estimate) : null;
   if (faculty && faculty !== FACULTY_OTHER) {
     out.faculty = faculty;
     out.department = f.department_estimate;
+  } else if (departmentOther) {
+    if (f.department_estimate) {
+      out.department = DEPARTMENT_OTHER;
+      out.degree_free = f.department_estimate;
+    }
   } else {
     out.faculty = FACULTY_OTHER;
     if (f.department_estimate) out.degree_free = f.department_estimate;
@@ -215,7 +231,7 @@ async function buildCreate(
 
 export async function buildRegistrationPlan(
   req: ChangeRequest,
-  deps: PlanDeps,
+  deps: PlanDeps & { registrationDepartmentOther?: boolean },
   registered?: RegisteredLookup,
 ): Promise<RegistrationPlan> {
   if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
@@ -235,7 +251,14 @@ export async function buildRegistrationPlan(
     name,
     false,
   );
-  const educationStep = await buildCreate(deps, education, educationFields(f), req.nationalId, name, true);
+  const educationStep = await buildCreate(
+    deps,
+    education,
+    educationFields(f, deps.registrationDepartmentOther !== false),
+    req.nationalId,
+    name,
+    true,
+  );
 
   const own = await ownAlumniRecord(deps.api, req);
   const idKey = registrationIdKey(req.nationalId);

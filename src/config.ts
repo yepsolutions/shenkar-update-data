@@ -45,6 +45,16 @@ const schema = z.object({
    * the companies board (COMPANIES in mapping/boards.ts; nothing happens while its id is empty). "false" = as before.
    */
   COMPANY_BOARD_SYNC: onByDefault(),
+  /**
+   * Switch, on by default: after an approved career change that set a job title is applied, the title is added to the
+   * roles board (ROLES in mapping/boards.ts; nothing happens while its id is empty). "false" = as before.
+   */
+  ROLE_BOARD_SYNC: onByDefault(),
+  /**
+   * Switch, on by default: a registration's department that is not in the list is written as department "אחר" with the
+   * typed name in degree_free and no faculty. "false" = previous behaviour (faculty "אחר" + degree_free).
+   */
+  REGISTRATION_DEPARTMENT_OTHER: onByDefault(),
 });
 
 export type Config = z.infer<typeof schema>;
