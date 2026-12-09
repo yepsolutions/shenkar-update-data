@@ -18,6 +18,7 @@ const TEXTS: Record<string, string> = {
   // registration
   GRADUATE_ALREADY_EXISTS: "תעודת הזהות כבר קיימת במאגר הבוגרים. יש לבדוק ידנית.",
   EMAIL_IN_USE: "כתובת המייל כבר רשומה אצל בוגר אחר. יש לבדוק ידנית.",
+  GRADUATE_EMAIL_ADDED: "בזמן האישור נוסף לרשומה מייל אחר. המייל מהבקשה לא נכתב, יש לבדוק ידנית.",
   INVALID_NATIONAL_ID: "תעודת הזהות בבקשה אינה תקינה. יש לבדוק ידנית.",
   NATIONAL_ID_MISMATCH: "תעודת הזהות בבקשה אינה עקבית. יש לבדוק ידנית.",
   PARENT_NATIONAL_ID_MISSING: "חסרה תעודת זהות בבקשה. יש לבדוק ידנית.",

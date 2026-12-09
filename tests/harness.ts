@@ -23,6 +23,7 @@ export function world(
   opts: {
     reqType?: string;
     registrationApply?: boolean;
+    registrationLinkEmptyEmail?: boolean;
     referralApply?: boolean;
     failureReasonWrite?: boolean;
     companySync?: (fake: FakeMonday) => CompanySync;
@@ -38,6 +39,7 @@ export function world(
     log: silentLogger,
     convert: { phoneCountry: "IL" },
     registrationApply: opts.registrationApply,
+    registrationLinkEmptyEmail: opts.registrationLinkEmptyEmail,
     referralApply: opts.referralApply,
     failureReasonWrite: opts.failureReasonWrite,
     companySync: opts.companySync?.(fake),

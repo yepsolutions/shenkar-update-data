@@ -83,6 +83,8 @@ const EMAIL = "Noa.Tester@Example.com";
 const FIRST = "נועה";
 const LAST = "בדיקתית";
 const EXT = "REQ-U-0A1B2C3D4E5F67";
+/** An existing graduate's email: with it the record blocks (GRADUATE_ALREADY_EXISTS); without one it would be linked. */
+const OTHER_EMAIL = "existing.grad@example.com";
 
 function regWorld(opts: { failureReasonWrite?: boolean } = {}): World {
   const w = world({ reqType: "בוגר שלא זוהה", failureReasonWrite: opts.failureReasonWrite });
@@ -120,7 +122,7 @@ const regSub = (w: World, fields: Record<string, string> = {}) =>
 describe("failure reason on the subitem", () => {
   it("a failed change gets the reason; sync נכשל as before", async () => {
     const w = regWorld();
-    w.fake.add(BOARDS.alumni.id, "250", { national_id: ID });
+    w.fake.add(BOARDS.alumni.id, "250", { national_id: ID, email_main: OTHER_EMAIL });
     const s = regSub(w);
     expect(await w.exec.process(s)).toMatchObject({ status: "failed", code: "GRADUATE_ALREADY_EXISTS" });
     expect(reason(w, s)).toBe(failureReasonText("GRADUATE_ALREADY_EXISTS"));
@@ -137,7 +139,7 @@ describe("failure reason on the subitem", () => {
   it("no ID, email, phone or name in any reason written", async () => {
     const texts: string[] = [];
     for (const setup of [
-      (w: World) => w.fake.add(BOARDS.alumni.id, "250", { national_id: ID }),
+      (w: World) => w.fake.add(BOARDS.alumni.id, "250", { national_id: ID, email_main: OTHER_EMAIL }),
       (w: World) => w.fake.add(BOARDS.alumni.id, "250", { national_id: "314159260", email_main: EMAIL.toLowerCase() }),
       () => undefined,
     ]) {
@@ -198,7 +200,7 @@ describe("failure reason on the subitem", () => {
       if (REASON in v) throw new MondayRejectedError("InvalidColumnIdException");
       return orig(b, i, v);
     };
-    w.fake.add(BOARDS.alumni.id, "250", { national_id: ID });
+    w.fake.add(BOARDS.alumni.id, "250", { national_id: ID, email_main: OTHER_EMAIL });
     const s = regSub(w);
     expect(await w.exec.process(s)).toMatchObject({ status: "failed", code: "GRADUATE_ALREADY_EXISTS" });
     expect(w.fake.col(s, "color_mm90k1tq")).toBe("נכשל");
@@ -215,7 +217,7 @@ describe("failure reason on the subitem", () => {
 
   it("switch off: nothing is written to the reason column (failure, manual review, success)", async () => {
     const w = regWorld({ failureReasonWrite: false });
-    w.fake.add(BOARDS.alumni.id, "250", { national_id: ID });
+    w.fake.add(BOARDS.alumni.id, "250", { national_id: ID, email_main: OTHER_EMAIL });
     await w.exec.process(regSub(w));
     const u = world({ reqType: "בוגר שלא זוהה", failureReasonWrite: false });
     const su = addSub(u, { board: "בוגרים", op: "הוספה", field: "__new_record__", newValue: "{}" });

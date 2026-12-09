@@ -52,11 +52,13 @@ const executor = new Executor({
   log,
   convert: { phoneCountry: config.DEFAULT_PHONE_COUNTRY },
   registrationApply: config.REGISTRATION_APPLY,
+  registrationLinkEmptyEmail: config.REGISTRATION_LINK_EMPTY_EMAIL,
   referralApply: config.REFERRAL_APPLY,
   failureReasonWrite: config.FAILURE_REASON_WRITE,
   companySync,
 });
 log.info("registration_apply", { enabled: config.REGISTRATION_APPLY });
+log.info("registration_link_empty_email", { enabled: config.REGISTRATION_APPLY && config.REGISTRATION_LINK_EMPTY_EMAIL });
 log.info("company_board_sync", { enabled: config.COMPANY_BOARD_SYNC, configured: companySync?.enabled ?? false });
 log.info("referral_apply", { enabled: config.REFERRAL_APPLY });
 const worker = new Worker(store, executor, log);

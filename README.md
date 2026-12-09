@@ -101,6 +101,17 @@ Alumni record (step 2's exception) and creates only the Education record. A lost
 for ordinary creates. `REGISTRATION_APPLY=false` restores the previous behaviour exactly (old id pattern only,
 `UNMATCHED_GRADUATE`).
 
+**Record without an email (`REGISTRATION_LINK_EMPTY_EMAIL`, on by default, needs `REGISTRATION_APPLY`).** The portal's
+sign-in with a national ID sends a person whose record has no email at all to the registration form (ID locked, sign-in
+email). Before the duplicate checks of step 2: if the request's ID is on exactly one active Alumni record (both ID forms;
+a passport-like ID, 5–20 capital letters/digits, exactly), its `email_main` and `email_extra` are both empty, and the
+email is on no other active record (search and the local list), the request's email is written into that record's
+`email_main` and the change ends `בוצע` (parent `alumni_id` = the ID; no Education record, `text_mm90g839` not written).
+The record is read again right before the write: another email there by then ⇒ `GRADUATE_EMAIL_ADDED`. Its main email
+already this one (a repeat or a resumed run) ⇒ `בוצע` with no write. Anything else follows the rules above
+(`GRADUATE_ALREADY_EXISTS`, `EMAIL_IN_USE`, a new graduate); a passport-like ID never creates one (`INVALID_NATIONAL_ID`, or
+`GRADUATE_ALREADY_EXISTS` when records carry it). `REGISTRATION_LINK_EMPTY_EMAIL=false` = the previous behaviour exactly.
+
 Limits: monday's search can lag behind a just-created item. If a create's answer is lost and the search does not show the
 new record yet, the change ends `MUTATION_FAILED_NOT_APPLIED`; approving again then stops with `GRADUATE_ALREADY_EXISTS`
 (no second record) and needs a person to link the subitem (`text_mm90g839`) to the record. `mobile` must be digits with
@@ -147,7 +158,7 @@ until no newer request arrived, so a stale calculation can never be the last wri
 result: the parent stays dirty and the worker's periodic sweep retries it.
 
 ## Environment
-See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switches `REGISTRATION_APPLY`, `REFERRAL_APPLY` and `FAILURE_REASON_WRITE`
+See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switches `REGISTRATION_APPLY`, `REGISTRATION_LINK_EMPTY_EMAIL`, `REFERRAL_APPLY` and `FAILURE_REASON_WRITE`
 (each on when unset or empty; `false` turns it off; any other value is refused at start-up). `WEBHOOK_TOKEN` is optional (if set, the webhook URL must end with `?token=<value>`; if unset the endpoint is open, which is safe because events only enqueue a subitem id and everything is re-verified in monday).
 
 ## Local development

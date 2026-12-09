@@ -21,7 +21,7 @@ import {
   type BoardSpec,
 } from "../mapping/boards";
 import { normText } from "../mapping/convert";
-import { isValidIsraeliId } from "../mapping/registration";
+import { isPassportLikeId, isValidIsraeliId } from "../mapping/registration";
 
 /** Change ids of ordinary requests: CHG-REQ-<letters/digits>-NNN (the only pattern when REGISTRATION_APPLY is false). */
 export const CHANGE_ID_RE = /^CHG-(REQ-[A-Z0-9]+)-(\d{3,})$/;
@@ -46,6 +46,11 @@ export interface ParseOptions {
   registration?: boolean;
   /** REFERRAL_APPLY: accept REF- change ids (portal referrals). */
   referral?: boolean;
+  /**
+   * REGISTRATION_LINK_EMPTY_EMAIL: a registration may also carry a passport-like ID (the portal's sign-in with a
+   * national ID); it can only link an existing record (executor), never create one.
+   */
+  linkEmptyEmail?: boolean;
 }
 
 export function changeIdPattern(opts: ParseOptions): RegExp {
@@ -144,7 +149,7 @@ function isRegistrationShape(sub: MItem, parent: MItem): boolean {
   );
 }
 
-function parseRegistration(sub: MItem, parent: MItem, changeId: string, extReqId: string): ChangeRequest {
+function parseRegistration(sub: MItem, parent: MItem, changeId: string, extReqId: string, opts: ParseOptions): ChangeRequest {
   const rawJson = (sub.columns[SUB_COLS.changeJson]?.text ?? "").trim();
   if (!rawJson) throw new ValidationError("TECHNICAL_DATA_MISSING");
   const f = stringify(parseWith(createSchema, parseJson(rawJson)).fields);
@@ -152,7 +157,8 @@ function parseRegistration(sub: MItem, parent: MItem, changeId: string, extReqId
   // The ID: the parent's id_entered, validated as the portal does, and identical to the JSON's copy.
   const nationalId = text(parent, PARENT_COLS.idEntered);
   if (!nationalId) throw new ValidationError("PARENT_NATIONAL_ID_MISSING");
-  if (!isValidIsraeliId(nationalId)) throw new ValidationError("INVALID_NATIONAL_ID");
+  const passportOk = opts.linkEmptyEmail === true && isPassportLikeId(nationalId);
+  if (!isValidIsraeliId(nationalId) && !passportOk) throw new ValidationError("INVALID_NATIONAL_ID");
   if ((f.id_entered ?? "").trim() !== nationalId) throw new ValidationError("NATIONAL_ID_MISMATCH");
   // alumni_id is empty on a new registration; this backend writes the ID there after approval (so a retry sees it).
   const parentAlumniId = text(parent, PARENT_COLS.nationalId);
@@ -198,7 +204,7 @@ export function parseChange(sub: MItem, parent: MItem, opts: ParseOptions = {}):
   const extReqId = text(parent, PARENT_COLS.extReqId);
   if (!extReqId || m[1] !== extReqId) throw new ValidationError("CHANGE_PARENT_ID_MISMATCH");
 
-  if (registration && isRegistrationShape(sub, parent)) return parseRegistration(sub, parent, changeId, extReqId);
+  if (registration && isRegistrationShape(sub, parent)) return parseRegistration(sub, parent, changeId, extReqId, opts);
 
   const targetLabel = text(sub, SUB_COLS.targetBoard);
   if (targetLabel === LABELS.unmatchedTarget || text(parent, PARENT_COLS.reqType) !== LABELS.reqExisting) {

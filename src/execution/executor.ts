@@ -21,12 +21,17 @@ import type { CompanySync } from "./companySync";
 import { ParentStatusSync } from "./parentStatus";
 import { buildPlan, intentOf, reconcile, type Intent, type Plan } from "./plan";
 import {
+  buildEmailLinkPlan,
   buildRegistrationPlan,
   createIntentOf,
+  emailLinkIntent,
+  isEmailLinkIntent,
   isRegistrationIntent,
+  linkState,
   registrationEmailKey,
   registrationIntent,
   type CreateStep,
+  type EmailLinkPlan,
   type RegistrationIntent,
   type RegistrationPlan,
 } from "./registration";
@@ -43,6 +48,11 @@ export interface ExecutorDeps {
   referralApply?: boolean;
   /** FAILURE_REASON_WRITE switch; on unless exactly false (false = nothing written to the reason column). */
   failureReasonWrite?: boolean;
+  /**
+   * REGISTRATION_LINK_EMPTY_EMAIL switch; on unless exactly false: a registration whose ID is on one record without any
+   * email writes the request's email into that record instead of creating a graduate. false = previous behaviour.
+   */
+  registrationLinkEmptyEmail?: boolean;
   /** COMPANY_BOARD_SYNC: set only when the switch is on; absent = previous behaviour (no companies board access). */
   companySync?: CompanySync;
 }
@@ -63,9 +73,13 @@ export class Executor {
     return this.d.registrationApply !== false;
   }
 
-  /** Both switches, as parseChange / changeIdPattern take them. */
+  private get linkEmptyEmail(): boolean {
+    return this.registration && this.d.registrationLinkEmptyEmail !== false;
+  }
+
+  /** The switches, as parseChange / changeIdPattern take them. */
   private get switches() {
-    return { registration: this.registration, referral: this.d.referralApply !== false };
+    return { registration: this.registration, referral: this.d.referralApply !== false, linkEmptyEmail: this.linkEmptyEmail };
   }
 
   /** For an applied create: the id of its record if that record no longer exists/active on the expected board. */
@@ -276,6 +290,7 @@ export class Executor {
       } catch {
         done = null; // not a registration; finalize exactly as before
       }
+      if (isEmailLinkIntent(done)) return this.finalizeEmailLink(changeId, owner, subitemId, done.nationalId);
       if (isRegistrationIntent(done) && resultItemId)
         return this.finalizeRegistration(changeId, owner, subitemId, resultItemId, done.nationalId);
       return this.finalize(changeId, owner, subitemId, resultItemId);
@@ -286,6 +301,13 @@ export class Executor {
       if (!intentJson) throw new ManualReviewError("INTENT_MISSING");
       const recorded = JSON.parse(intentJson);
       if (isRegistrationIntent(recorded)) return this.resumeRegistration(changeId, owner, subitemId, recorded, depth);
+      if (isEmailLinkIntent(recorded)) {
+        // The email write may or may not have happened: validate again. The record then shows this email (done, no
+        // second write), still none (written again; the write is idempotent) or another one (fails).
+        if (depth >= 1) throw new ManualReviewError("RETRY_AFTER_RECONCILE_EXHAUSTED");
+        store.clearIntent(changeId, owner);
+        return this.run(changeId, owner, subitemId, "validating", null, null, depth + 1);
+      }
       const rec = await reconcile(api, recorded as Intent);
       log.info("reconciled", { changeId, result: rec.status });
       if (rec.status === "applied") {
@@ -381,7 +403,13 @@ export class Executor {
         throw new DeferredError("TARGET_BUSY");
       }
     }
-    const plan = await buildRegistrationPlan(req, this.d, (idKey, emailKey) => store.registeredRecords(idKey, emailKey));
+    const registered = (idKey: string, emailKey: string) => store.registeredRecords(idKey, emailKey);
+    if (this.linkEmptyEmail) {
+      // Before today's duplicate checks: the ID's one record has no email at all ⇒ write this email into it.
+      const link = await buildEmailLinkPlan(req, this.d, registered);
+      if (link) return this.runEmailLink(changeId, owner, subitemId, req, link);
+    }
+    const plan = await buildRegistrationPlan(req, this.d, registered);
     store.renew(changeId, owner);
 
     await this.setSync(subitemId, LABELS.syncRunning);
@@ -489,17 +517,90 @@ export class Executor {
     alumniId: string,
     nationalId: string,
   ): Promise<Outcome> {
+    await this.linkParentRequest(changeId, subitemId, nationalId);
+    return this.finalize(changeId, owner, subitemId, alumniId);
+  }
+
+  /** The parent request's alumni_id = the ID (only that column; req_type and the reviewer's columns are never touched). */
+  private async linkParentRequest(changeId: string, subitemId: string, nationalId: string) {
     const { api, log } = this.d;
     const sub = await api.getItem(subitemId);
     if (sub?.parentId) {
       const parent = await api.getItem(sub.parentId);
       if (parent && parent.boardId === PARENT_BOARD_ID && text(parent, PARENT_COLS.nationalId) !== nationalId) {
-        // Only alumni_id is written; req_type and the reviewer's columns are never touched.
         await this.controlWrite(PARENT_BOARD_ID, parent.id, { [PARENT_COLS.nationalId]: nationalId });
         log.info("registration_parent_linked", { changeId, parentId: parent.id });
       }
     }
-    return this.finalize(changeId, owner, subitemId, alumniId);
+  }
+
+  // ---- record without an email (REGISTRATION_LINK_EMPTY_EMAIL) ----------------------------------------------------
+  // Steps: still approved → the record read again right before the write → email_main written (intent recorded first; a
+  // lost answer is checked by reading the record) → local registrations list → parent alumni_id → sync בוצע. Nothing is
+  // created, and text_mm90g839 is not written (it marks a record this registration created).
+
+  private async runEmailLink(
+    changeId: string,
+    owner: string,
+    subitemId: string,
+    req: ChangeRequest,
+    plan: EmailLinkPlan,
+  ): Promise<Outcome> {
+    const { api, store, log } = this.d;
+    if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
+    store.renew(changeId, owner);
+    await this.setSync(subitemId, LABELS.syncRunning);
+    await this.refreshParent(req.parentId);
+    // Last look before the write: still approved?
+    await this.loadAndParse(subitemId);
+
+    // The record again, read directly: it may have changed since the check.
+    const record = await api.getItem(plan.alumniId);
+    const alumni = BOARDS.alumni;
+    if (
+      !record ||
+      record.state !== "active" ||
+      record.boardId !== alumni.id ||
+      !plan.forms.includes((record.columns[alumni.ownerColumn]?.text ?? "").trim())
+    ) {
+      throw new ValidationError("GRADUATE_NOT_FOUND");
+    }
+    const state = linkState(record, req.fields.email_main);
+    if (state === "other") throw new ValidationError("GRADUATE_EMAIL_ADDED");
+
+    store.beginMutation(changeId, owner, emailLinkIntent(plan));
+    if (state === "linked") {
+      log.info("registration_email_already_linked", { changeId, itemId: plan.alumniId });
+    } else {
+      try {
+        await api.changeColumns(alumni.id, plan.alumniId, { email_main: plan.value });
+      } catch (e) {
+        if (e instanceof MondayRejectedError) {
+          store.clearIntent(changeId, owner);
+          throw e;
+        }
+        if (e instanceof MondayUncertainError || e instanceof MondayTransientError) {
+          log.warn("mutation_outcome_uncertain", { changeId });
+          const after = await api.getItem(plan.alumniId);
+          if (!after || linkState(after, req.fields.email_main) !== "linked") {
+            store.clearIntent(changeId, owner);
+            throw new ValidationError("MUTATION_FAILED_NOT_APPLIED");
+          }
+        } else {
+          throw e;
+        }
+      }
+      log.info("registration_email_linked", { changeId, itemId: plan.alumniId });
+    }
+    // Known locally at once: a registration with this email right after is stopped even while the search lags.
+    store.rememberRegistration(plan.alumniId, plan.idKey, plan.emailKey);
+    store.setMutated(changeId, owner, null);
+    return this.finalizeEmailLink(changeId, owner, subitemId, plan.nationalId);
+  }
+
+  private async finalizeEmailLink(changeId: string, owner: string, subitemId: string, nationalId: string): Promise<Outcome> {
+    await this.linkParentRequest(changeId, subitemId, nationalId);
+    return this.finalize(changeId, owner, subitemId, null);
   }
 
   private async execute(plan: Plan, changeId: string, owner: string): Promise<string | null> {

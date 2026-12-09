@@ -59,3 +59,12 @@ export function isValidIsraeliId(id: string): boolean {
   }
   return sum % 10 === 0;
 }
+
+/**
+ * A passport-like ID as the portal's sign-in accepts it (server/src/portal/nationalIdCheck.ts, signInIdValue): 5 to 20
+ * capital letters and digits, and not a valid Israeli ID. Accepted only to link an existing record
+ * (REGISTRATION_LINK_EMPTY_EMAIL); it never creates a graduate.
+ */
+export function isPassportLikeId(id: string): boolean {
+  return /^[A-Z0-9]{5,20}$/.test(id) && !isValidIsraeliId(id);
+}

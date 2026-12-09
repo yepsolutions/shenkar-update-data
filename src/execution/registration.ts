@@ -14,7 +14,7 @@ import type { MItem, MondayApi } from "../domain";
 import { ValidationError } from "../errors";
 import { BOARDS, type BoardSpec } from "../mapping/boards";
 import { comparableOfItem, hashComparable } from "../mapping/convert";
-import { FACULTY_OTHER, SHENKAR_INSTITUTION, facultyOfDepartment } from "../mapping/registration";
+import { FACULTY_OTHER, SHENKAR_INSTITUTION, facultyOfDepartment, isValidIsraeliId } from "../mapping/registration";
 import type { ChangeRequest, RegistrationFields } from "../validation/change";
 import { convertField, type PlanDeps } from "./plan";
 
@@ -84,10 +84,9 @@ export function idForms(nationalId: string): string[] {
 
 const ownerText = (item: MItem, column: string) => (item.columns[column]?.text ?? "").trim();
 
-/** Active Alumni records whose national_id is exactly one of the ID's forms. */
-export async function findAlumniById(api: MondayApi, nationalId: string): Promise<MItem[]> {
+/** Active Alumni records whose national_id is exactly one of the ID's forms (by default both Israeli forms). */
+export async function findAlumniById(api: MondayApi, nationalId: string, forms = idForms(nationalId)): Promise<MItem[]> {
   const spec = BOARDS.alumni;
-  const forms = idForms(nationalId);
   const found = new Map<string, MItem>();
   for (const form of forms) {
     for (const i of await api.findItemsByColumn(spec.id, spec.ownerColumn, form)) {
@@ -258,4 +257,88 @@ export async function buildRegistrationPlan(
     alumni: alumniStep,
     education: educationStep,
   };
+}
+
+// ---- record without an email: link the request's email to it (REGISTRATION_LINK_EMPTY_EMAIL) ---------------------
+// The portal sends a person whose record (found by the ID at sign-in) has no email at all to the registration form. On
+// approval no graduate is created: the request's email (the sign-in email) is written into that record's email_main.
+
+export interface EmailLinkPlan {
+  nationalId: string;
+  /** The forms the record's national_id may have: both Israeli forms, or the passport-like text exactly. */
+  forms: string[];
+  /** Keys of the local registrations list (hashes; no plaintext at rest). */
+  idKey: string;
+  emailKey: string;
+  /** The Alumni record that gets the email. */
+  alumniId: string;
+  /** email_main as monday takes it. */
+  value: unknown;
+  /** The record's main email is already this one (a repeat, or a run resumed after the write): nothing to write. */
+  done: boolean;
+}
+
+/** The forms of a registration's ID on the board: both Israeli forms, or a passport-like value exactly. */
+export function linkIdForms(nationalId: string): string[] {
+  return isValidIsraeliId(nationalId) ? idForms(nationalId) : [nationalId];
+}
+
+/** The record's emails against the request's: already its main email, no email at all, or another email. */
+export function linkState(item: MItem, email: string): "linked" | "empty" | "other" {
+  const want = normalizeEmail(email);
+  const main = emailsOf(item, "email_main");
+  if (main.includes(want)) return "linked";
+  return main.length || emailsOf(item, "email_extra").length ? "other" : "empty";
+}
+
+/**
+ * Checked before today's duplicate rules. A link when the request's ID is on exactly ONE active Alumni record whose main
+ * and extra email are both empty (or whose main email is already this one), and the email is on no other active record
+ * (search, and the local list of records registrations wrote; otherwise EMAIL_IN_USE). null = not a link: today's
+ * registration rules apply. A request with its own record (text_mm90g839, from an earlier create) is never a link. A
+ * passport-like ID can only link; otherwise it fails as before (INVALID_NATIONAL_ID), or with GRADUATE_ALREADY_EXISTS
+ * when records carry it.
+ */
+export async function buildEmailLinkPlan(
+  req: ChangeRequest,
+  deps: PlanDeps,
+  registered?: RegisteredLookup,
+): Promise<EmailLinkPlan | null> {
+  if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
+  const israeli = isValidIsraeliId(req.nationalId);
+  const notALink = (found: number): null => {
+    if (israeli) return null;
+    throw new ValidationError(found ? "GRADUATE_ALREADY_EXISTS" : "INVALID_NATIONAL_ID");
+  };
+  if (req.targetRecordId) return notALink(0);
+  const alumni = BOARDS.alumni;
+  await deps.schema.assertOwnerColumn(alumni);
+  const forms = linkIdForms(req.nationalId);
+  const records = await findAlumniById(deps.api, req.nationalId, forms);
+  if (records.length !== 1) return notALink(records.length);
+  const record = records[0]!;
+  const state = linkState(record, req.fields.email_main);
+  if (state === "other") return notALink(1);
+  // Converted before anything is written: a bad email fails here.
+  const { monday } = await convertField(deps, alumni, "email_main", req.fields.email_main);
+  const idKey = registrationIdKey(req.nationalId);
+  const emailKey = registrationEmailKey(req.fields.email_main);
+  const base = { nationalId: req.nationalId, forms, idKey, emailKey, alumniId: record.id, value: monday };
+  if (state === "linked") return { ...base, done: true };
+  const local = registered?.(idKey, emailKey) ?? { byId: [], byEmail: [] };
+  if ((await findAlumniByEmail(deps.api, req.fields.email_main)).some((i) => i.id !== record.id && i.state === "active"))
+    throw new ValidationError("EMAIL_IN_USE");
+  if ((await activeAlumniAmong(deps.api, local.byEmail.filter((id) => id !== record.id))).length)
+    throw new ValidationError("EMAIL_IN_USE");
+  return { ...base, done: false };
+}
+
+/** Persisted before the email write: ids, the ID (as every intent holds it) and a hash of the email, never the email. */
+export function emailLinkIntent(plan: EmailLinkPlan) {
+  return { kind: "link_email" as const, nationalId: plan.nationalId, alumniId: plan.alumniId, emailKey: plan.emailKey };
+}
+export type EmailLinkIntent = ReturnType<typeof emailLinkIntent>;
+
+export function isEmailLinkIntent(v: unknown): v is EmailLinkIntent {
+  return !!v && typeof v === "object" && (v as { kind?: unknown }).kind === "link_email";
 }

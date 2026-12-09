@@ -27,6 +27,12 @@ const schema = z.object({
    * "false" = previous behaviour exactly (registration left for manual review, old change-id pattern only).
    */
   REGISTRATION_APPLY: onByDefault(),
+  /**
+   * Switch, on by default (with REGISTRATION_APPLY): a registration whose ID is on exactly one active Alumni record with
+   * no email at all writes the request's email into that record's email_main (no new graduate). "false" = previous
+   * behaviour exactly (GRADUATE_ALREADY_EXISTS; a passport-like ID is INVALID_NATIONAL_ID).
+   */
+  REGISTRATION_LINK_EMPTY_EMAIL: onByDefault(),
   /** Switch, on by default: portal referral requests (CHG-REF-…) are applied. "false" = previous behaviour (ignored). */
   REFERRAL_APPLY: onByDefault(),
   /**
