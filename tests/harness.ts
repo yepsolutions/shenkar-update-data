@@ -32,6 +32,7 @@ export function world(
     parentStatusRuleV2?: boolean;
     registrationLinkEducation?: boolean;
     registrationLinkFillEmpty?: boolean;
+    referralToAlumni?: boolean;
   } = {},
 ): World {
   const fake = new FakeMonday();
@@ -53,6 +54,7 @@ export function world(
     parentStatusRuleV2: opts.parentStatusRuleV2,
     registrationLinkEducation: opts.registrationLinkEducation,
     registrationLinkFillEmpty: opts.registrationLinkFillEmpty,
+    referralToAlumni: opts.referralToAlumni,
   });
   const worker = new Worker(store, exec, silentLogger, 1000, 3);
   fake.add(PARENT_BOARD_ID, PARENT, {

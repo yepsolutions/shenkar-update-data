@@ -441,8 +441,8 @@ describe("change ids", () => {
     expect(CHANGE_ID_RE.test("CHG-REF-ABCDEF01234567-001")).toBe(false);
   });
 
-  it("a portal referral (REF-…) of a known graduate is applied", async () => {
-    const w = world();
+  it("a portal referral (REF-…) of a known graduate is applied (REFERRAL_TO_ALUMNI off: referrals item on approval)", async () => {
+    const w = world({ referralToAlumni: false });
     w.fake.items.get(PARENT)!.columns.ext_req_id!.text = "REF-ABCDEF01234567";
     const s = addSub(w, {
       board: "הפניות בוגרים",
@@ -551,6 +551,31 @@ describe("registration: back-to-back duplicates while monday's search lags", () 
     expect(creates(w, BOARDS.alumni.id)).toHaveLength(2);
   });
 
+  it("lost answer on the Alumni create while the search lags: fails at once, no repeated search (guard, review 49)", async () => {
+    const w = regWorld();
+    w.fake.searchLag = true;
+    let once = true;
+    w.fake.hooks.after = (kind, args) => {
+      if (once && kind === "create" && args.boardId === BOARDS.alumni.id) {
+        once = false;
+        throw lost();
+      }
+    };
+    const waits: number[] = [];
+    const exec = new Executor({
+      api: w.fake,
+      store: w.store,
+      schema: new SchemaGuard(w.fake, 600_000, () => w.clock.t),
+      log: createLogger("error", () => {}),
+      convert: { phoneCountry: "IL" },
+      sleep: async (ms: number) => {
+        waits.push(ms);
+      },
+    } as ConstructorParameters<typeof Executor>[0]);
+    expect(await exec.process(regSub(w))).toMatchObject({ status: "failed", code: "MUTATION_FAILED_NOT_APPLIED" });
+    expect(waits).toHaveLength(0);
+  });
+
   it("the email is locked while another registration with it runs", async () => {
     const w = regWorld();
     const other = "CHG-REQ-U-AAAAAAAAAAAAAA-001";
@@ -636,7 +661,8 @@ describe("switches alone", () => {
   });
 
   it("REGISTRATION_APPLY off, REFERRAL_APPLY on: REF- applied, registration ignored", async () => {
-    const w = world({ registrationApply: false });
+    // REFERRAL_TO_ALUMNI off: the approval creates the referrals item, as before.
+    const w = world({ registrationApply: false, referralToAlumni: false });
     w.fake.items.get(PARENT)!.columns.ext_req_id!.text = "REF-ABCDEF01234567";
     const ref = addSub(w, { board: "הפניות בוגרים", op: "הוספה", field: "__new_record__", newValue: JSON.stringify({ schemaVersion: 1, fields: { ref_first: "שני", ref_last: "כהן" } }), changeId: "CHG-REF-ABCDEF01234567-001" });
     expect(await w.exec.process(ref)).toMatchObject({ status: "applied" });

@@ -69,7 +69,11 @@ const executor = new Executor({
   parentStatusRuleV2: config.PARENT_STATUS_RULE_V2,
   registrationLinkEducation: config.REGISTRATION_LINK_EDUCATION,
   registrationLinkFillEmpty: config.REGISTRATION_LINK_FILL_EMPTY,
+  referralToAlumni: config.REFERRAL_TO_ALUMNI,
+  maxAttemptsReason: config.MAX_ATTEMPTS_REASON,
 });
+log.info("referral_to_alumni", { enabled: config.REFERRAL_TO_ALUMNI });
+log.info("max_attempts_reason", { enabled: config.MAX_ATTEMPTS_REASON });
 const linkOn = config.REGISTRATION_APPLY && config.REGISTRATION_LINK_EMPTY_EMAIL;
 log.info("parent_status_rule_v2", { enabled: config.PARENT_STATUS_RULE_V2 });
 log.info("registration_link_education", { enabled: linkOn && config.REGISTRATION_LINK_EDUCATION });

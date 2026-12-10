@@ -12,17 +12,18 @@
 import { createHash } from "node:crypto";
 import type { MItem, MondayApi } from "../domain";
 import { ValidationError } from "../errors";
-import { BOARDS, type BoardSpec } from "../mapping/boards";
+import { BOARDS, REFERRAL_ALUMNI_SPEC, REFERRAL_COLS, type BoardSpec } from "../mapping/boards";
 import { comparableOfItem, hashComparable } from "../mapping/convert";
 import {
   DEPARTMENT_OTHER,
   FACULTY_OTHER,
   SHENKAR_INSTITUTION,
   facultyOfDepartment,
+  isPassportLikeId,
   isValidIsraeliId,
 } from "../mapping/registration";
-import type { ChangeRequest, RegistrationFields } from "../validation/change";
-import { convertField, type PlanDeps } from "./plan";
+import type { ApprovedReferral, ChangeRequest, ReferralDetails, RegistrationFields } from "../validation/change";
+import { convertField, verifyGraduate, type PlanDeps } from "./plan";
 
 export interface CreateStep {
   boardId: string;
@@ -467,4 +468,155 @@ export async function buildLinkExtras(
 
 export function isEmailLinkIntent(v: unknown): v is EmailLinkIntent {
   return !!v && typeof v === "object" && (v as { kind?: unknown }).kind === "link_email";
+}
+
+// ---- refer a friend: an approved referral creates the friend as a new graduate (REFERRAL_TO_ALUMNI) ---------------
+// The same safety as a registration's Alumni record: ID check (both Israeli forms, or the passport-like text exactly),
+// email check (email_main / email_extra and the local registrations list), crash-safe create reconciled from monday, and
+// adoption of the record whose id this backend already wrote into the subitem's text_mm90g839. No email-link path.
+// Spec 46: names, phone and education come from the approved details (subitem long_text_mm9xtrbq), never from the
+// referrer; the item is named after the FRIEND. An Education record only when a department is given, built exactly as
+// the registration create path builds it (educationFields, the department rule, an identical record adopted).
+
+/**
+ * The friend's ID as the approval app wrote it: a valid Israeli ID in its 9-digit form (a shorter digits-only form that
+ * is valid once padded with leading zeros is padded), or a passport-like value with at least one letter, exactly.
+ * A value of digits only that fails the Israeli check (a typo, or more than 9 digits) is never taken as a passport
+ * (review 49 finding 3). Anything else: INVALID_NATIONAL_ID.
+ */
+export function referralFriendId(raw: string): string {
+  const v = raw.trim();
+  if (/^\d+$/.test(v)) {
+    if (v.length <= 9 && isValidIsraeliId(v.padStart(9, "0"))) return v.padStart(9, "0");
+    throw new ValidationError("INVALID_NATIONAL_ID");
+  }
+  if (isPassportLikeId(v)) return v; // here it has at least one letter
+  throw new ValidationError("INVALID_NATIONAL_ID");
+}
+
+export interface ReferralPlan {
+  /** The friend's ID as written on the new record (9-digit Israeli form, or the passport-like text). */
+  nationalId: string;
+  idKey: string;
+  emailKey: string;
+  /** This referral's own Alumni record (id in text_mm90g839, verified): already created, adopted. */
+  adoptedAlumniId?: string;
+  alumni: CreateStep;
+  /** Spec 46: the Education record, only when the approved details give a department (existingId = adopt, no create). */
+  education?: CreateStep;
+}
+
+/**
+ * Persisted before each step: the create intents (ids, the ID, hashes) and the local-list keys (hashes). stage "alumni"
+ * before the Alumni create, "education" (with alumniId) before the Education create, as registrationIntent does. Without
+ * an Education step only the stage "alumni" is recorded (an intent without a stage is read the same way).
+ */
+export function referralIntent(plan: ReferralPlan, stage: "alumni" | "education" = "alumni", alumniId: string | null = null) {
+  return {
+    kind: "referral_alumni" as const,
+    stage,
+    alumniId,
+    nationalId: plan.nationalId,
+    idKey: plan.idKey,
+    emailKey: plan.emailKey,
+    alumni: createIntentOf(plan.alumni),
+    education: plan.education ? createIntentOf(plan.education) : undefined, // left out of the stored JSON when none
+  };
+}
+export type ReferralIntent = ReturnType<typeof referralIntent>;
+
+export function isReferralIntent(v: unknown): v is ReferralIntent {
+  return !!v && typeof v === "object" && (v as { kind?: unknown }).kind === "referral_alumni";
+}
+
+/** The record named in text_mm90g839 from an earlier attempt of this referral, read directly; inconsistent stops it. */
+async function ownReferralRecord(api: MondayApi, id: string | undefined, forms: string[]): Promise<string | undefined> {
+  if (!id) return undefined;
+  const item = await api.getItem(id);
+  if (!item || item.state !== "active") throw new ValidationError("REGISTRATION_RECORD_NOT_ACTIVE");
+  if (item.boardId !== BOARDS.alumni.id) throw new ValidationError("REGISTRATION_RECORD_WRONG_BOARD");
+  if (!forms.includes(ownerText(item, BOARDS.alumni.ownerColumn))) throw new ValidationError("REGISTRATION_RECORD_MISMATCH");
+  return item.id;
+}
+
+/**
+ * The Education values of an approved referral: the registration create path's educationFields with the approved
+ * department ("אחר" → the typed name, handled by the department rule) and year. null = no department: no record.
+ */
+export function referralEducationFields(d: ApprovedReferral, departmentOther = true): Record<string, string> | null {
+  if (!d.department) return null;
+  const f: RegistrationFields = {
+    first_name: d.first,
+    last_name: d.last,
+    mobile: d.phone,
+    email_main: "",
+    department_estimate: d.department === DEPARTMENT_OTHER ? d.departmentOther : d.department,
+    graduation_year_estimate: d.year,
+  };
+  return educationFields(f, departmentOther);
+}
+
+/**
+ * Verified, side-effect-free plan for an approved referral. req = the parsed referral (a create on the referrals board;
+ * req.nationalId = the referrer's ID from the parent). Alumni values: national_id, first_name, last_name (from the
+ * approved details), email_main, the referrer's ID in text_mm9xezb8, and mobile when the details give a phone; nothing
+ * else. Education (spec 46): only when the details give a department.
+ */
+export async function buildReferralPlan(
+  req: ChangeRequest,
+  deps: PlanDeps & { registrationDepartmentOther?: boolean },
+  details: ReferralDetails,
+  registered?: RegisteredLookup,
+): Promise<ReferralPlan> {
+  if (req.op !== "create" || req.board.key !== "referrals") throw new ValidationError("NOT_A_REFERRAL");
+  const approved = details.approved;
+  if (!details.friendId || !details.friendEmail || !approved) throw new ValidationError("REFERRAL_DETAILS_MISSING");
+  const spec = REFERRAL_ALUMNI_SPEC;
+  await deps.schema.assertOwnerColumn(spec);
+  const nationalId = referralFriendId(details.friendId);
+  const { first, last } = approved; // never empty (parseApprovedDetails)
+  const name = `${first} ${last}`;
+  // The referrer: exactly one active graduate whose national_id text equals the parent's ID (exact string), as today's
+  // referral plan requires. The referrer column gets that record's own national_id text (the View matches it exactly).
+  const referrer = await verifyGraduate(deps.api, req.nationalId);
+  const referrerId = ownerText(referrer, BOARDS.alumni.ownerColumn);
+
+  // Every value of both records is converted first: a bad email or phone, a missing column or label fails before
+  // anything is searched or created. An empty phone is not written (buildCreate skips empty values).
+  const alumni = await buildCreate(
+    deps,
+    spec,
+    {
+      first_name: first,
+      last_name: last,
+      mobile: approved.phone,
+      email_main: details.friendEmail,
+      [REFERRAL_COLS.referrerId]: referrerId,
+    },
+    nationalId,
+    name,
+    false,
+  );
+  const educationValues = referralEducationFields(approved, deps.registrationDepartmentOther !== false);
+  let education: CreateStep | undefined;
+  if (educationValues) {
+    await deps.schema.assertOwnerColumn(BOARDS.education);
+    // Owner = the friend's ID as written on the new Alumni record; an identical active record is adopted, not created.
+    education = await buildCreate(deps, BOARDS.education, educationValues, nationalId, name, true);
+  }
+
+  const forms = linkIdForms(nationalId);
+  const own = await ownReferralRecord(deps.api, details.targetRecordId, forms);
+  const idKey = registrationIdKey(nationalId);
+  const emailKey = registrationEmailKey(details.friendEmail);
+  const local = registered?.(idKey, emailKey) ?? { byId: [], byEmail: [] };
+  const others = (ids: string[]) => ids.filter((id) => id !== own);
+
+  if ((await findAlumniById(deps.api, nationalId, forms)).some((i) => i.id !== own))
+    throw new ValidationError("GRADUATE_ALREADY_EXISTS");
+  if ((await activeAlumniAmong(deps.api, others(local.byId))).length) throw new ValidationError("GRADUATE_ALREADY_EXISTS");
+  if ((await findAlumniByEmail(deps.api, details.friendEmail)).some((i) => i.id !== own)) throw new ValidationError("EMAIL_IN_USE");
+  if ((await activeAlumniAmong(deps.api, others(local.byEmail))).length) throw new ValidationError("EMAIL_IN_USE");
+
+  return { nationalId, idKey, emailKey, adoptedAlumniId: own, alumni, education };
 }

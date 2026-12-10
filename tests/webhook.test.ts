@@ -72,13 +72,29 @@ describe("webhook", () => {
   it.each([
     ["rejected", "נדחה"],
     ["pending approval", "ממתין לאישור"],
-  ])("a %s decision enqueues a parent-status refresh, not a change", async (_n, label) => {
-    const { app, store } = setup();
+  ])("a %s decision enqueues a parent-status refresh, not a change (REFERRAL_TO_ALUMNI off)", async (_n, label) => {
+    const { app, store } = setup({ REFERRAL_TO_ALUMNI: "false" });
     const r = await request(app).post(`/handle-approval?token=${TOKEN}`).send(ev({ value: { label: { text: label } } }));
     expect(r.status).toBe(200);
     expect(r.body.parentRefresh).toBe(true);
     const job = store.db.prepare("SELECT kind FROM jobs").get() as { kind: string };
     expect(job.kind).toBe("parent");
+  });
+
+  it("REFERRAL_TO_ALUMNI on (default): a rejection enqueues a change job and a parent refresh", async () => {
+    const { app, store } = setup();
+    const r = await request(app).post(`/handle-approval?token=${TOKEN}`).send(ev({ value: { label: { text: "נדחה" } } }));
+    expect(r.status).toBe(200);
+    expect(r.body.parentRefresh).toBe(true);
+    const kinds = (store.db.prepare("SELECT kind FROM jobs ORDER BY id").all() as Array<{ kind: string }>).map((j) => j.kind);
+    expect(kinds).toEqual(["change", "parent"]);
+  });
+
+  it("REFERRAL_TO_ALUMNI on: a pending decision still enqueues only a parent refresh (guard)", async () => {
+    const { app, store } = setup();
+    await request(app).post(`/handle-approval?token=${TOKEN}`).send(ev({ value: { label: { text: "ממתין לאישור" } } }));
+    const kinds = (store.db.prepare("SELECT kind FROM jobs ORDER BY id").all() as Array<{ kind: string }>).map((j) => j.kind);
+    expect(kinds).toEqual(["parent"]);
   });
 
   it("an unknown decision label is ignored", async () => {

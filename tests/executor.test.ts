@@ -95,7 +95,8 @@ describe("create", () => {
     ["community", "תחומי עניין", { activity_type: "מרכז יזמות", interest_status: "מעוניין" }],
     ["referrals", "הפניות בוגרים", { ref_first: "שני", ref_last: "כהן", ref_phone: "054-555-5555" }],
   ])("creates on %s", async (key, label, fields) => {
-    const w = world();
+    // REFERRAL_TO_ALUMNI off: an approved referral creates the referrals item, as before (on: tests/referralAlumni.test.ts).
+    const w = world({ referralToAlumni: false });
     const s = addSub(w, { board: label, op: "הוספה", field: "__new_record__", newValue: JSON.stringify({ schemaVersion: 1, fields }) });
     expect((await run(w, s)).status).toBe("applied");
     const c = w.fake.mutations.find((m) => m.kind === "create")!;

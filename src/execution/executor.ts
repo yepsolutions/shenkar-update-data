@@ -11,23 +11,44 @@ import {
   ValidationError,
 } from "../errors";
 import type { Logger } from "../logger";
-import { BOARDS, LABELS, PARENT_BOARD_ID, PARENT_COLS, SUBITEM_BOARD_ID, SUB_COLS } from "../mapping/boards";
+import {
+  BOARDS,
+  LABELS,
+  PARENT_BOARD_ID,
+  PARENT_COLS,
+  REFERRAL_COLS,
+  REFERRAL_LABELS,
+  REFERRAL_REJECT_SPEC,
+  SUBITEM_BOARD_ID,
+  SUB_COLS,
+} from "../mapping/boards";
 import { comparableOfItem, type ConvertOpts } from "../mapping/convert";
 import { failureReasonText, isServiceReason } from "../mapping/failureReasons";
 import type { SchemaGuard } from "../monday/schema";
 import type { Store } from "../store/store";
-import { changeIdPattern, parseChange, type ChangeRequest } from "../validation/change";
+import {
+  changeIdPattern,
+  isReferralShape,
+  parseChange,
+  referralDetails,
+  type ChangeRequest,
+  type ReferralDetails,
+} from "../validation/change";
 import type { CompanySync, RoleSync } from "./companySync";
 import { ParentStatusSync } from "./parentStatus";
-import { buildPlan, intentOf, reconcile, type Intent, type Plan } from "./plan";
+import { buildPlan, intentOf, reconcile, type Intent, type Plan, type Reconciled } from "./plan";
 import {
   buildEmailLinkPlan,
   buildLinkExtras,
+  buildReferralPlan,
   buildRegistrationPlan,
   createIntentOf,
   emailLinkIntent,
   isEmailLinkIntent,
+  isReferralIntent,
   isRegistrationIntent,
+  referralFriendId,
+  referralIntent,
   linkFillValues,
   linkState,
   registrationEmailKey,
@@ -82,7 +103,29 @@ export interface ExecutorDeps {
    * the request's first_name / last_name / mobile into the record only where that field is empty. false = previous behaviour.
    */
   registrationLinkFillEmpty?: boolean;
+  /**
+   * REFERRAL_TO_ALUMNI switch; on unless exactly false: an approved referral creates the friend on the Alumni board, a
+   * rejected one creates the referrals item with handling_status "אינו בוגר" (nothing when closed as "בוגר קיים"), and a
+   * decision changed after it was applied writes nothing (נכשל). false = previous behaviour exactly.
+   */
+  referralToAlumni?: boolean;
+  /**
+   * MAX_ATTEMPTS_REASON switch; on unless exactly false: a change skipped because its attempts are used up gets sync נכשל
+   * and the reason MAX_ATTEMPTS_REACHED. false = previous behaviour (skipped, nothing written).
+   */
+  maxAttemptsReason?: boolean;
+  /** Waits between the searches after a referral create's lost answer (review 49 finding 2). Tests pass a fake. */
+  sleep?: (ms: number) => Promise<void>;
 }
+
+/**
+ * Review 49 finding 2, referral creates only: after a lost answer and a first search that does not find the record,
+ * search again after these waits (ms; 120 s in total). Engineering judgment: monday's search usually catches up within
+ * seconds; 2 minutes covers a slow index, and each wait is shorter than the 120 s lease, which is renewed around it.
+ */
+export const REFERRAL_LAG_WAITS_MS = [5_000, 10_000, 20_000, 30_000, 55_000] as const;
+
+const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export type Outcome =
   | { status: "ignored"; reason: string }
@@ -93,7 +136,11 @@ export class Executor {
   private readonly parents: ParentStatusSync;
 
   constructor(private readonly d: ExecutorDeps) {
-    this.parents = new ParentStatusSync(d.api, d.store, d.log, d.parentStatusRuleV2 !== false);
+    this.parents = new ParentStatusSync(d.api, d.store, d.log, d.parentStatusRuleV2 !== false, d.referralToAlumni !== false);
+  }
+
+  private get referralToAlumni(): boolean {
+    return this.d.referralToAlumni !== false;
   }
 
   private get registration(): boolean {
@@ -169,12 +216,17 @@ export class Executor {
    * reason this backend wrote earlier (reason = null). Only while the subitem is approved: a staff member's rejection
    * reason (decision נדחה) is never touched, and a clear never removes text that this backend did not write.
    */
-  private async writeReasonQuiet(subitemId: string, code: string | null) {
+  private async writeReasonQuiet(subitemId: string, code: string | null, onRejected = false) {
     if (this.d.failureReasonWrite === false) return;
     try {
       const sub = await this.d.api.getItem(subitemId);
-      if (!sub || sub.boardId !== SUBITEM_BOARD_ID || text(sub, SUB_COLS.decision) !== LABELS.approved) return;
+      if (!sub || sub.boardId !== SUBITEM_BOARD_ID) return;
       const current = text(sub, SUB_COLS.failureReason);
+      const decision = text(sub, SUB_COLS.decision);
+      // REFERRAL_TO_ALUMNI (onRejected): on a rejected referral only an empty column or a reason this backend wrote is
+      // replaced, so a staff member's rejection reason is never touched.
+      const rejectedOk = onRejected && decision === LABELS.rejected && (current === "" || isServiceReason(current));
+      if (decision !== LABELS.approved && !rejectedOk) return;
       const wanted = code === null ? "" : failureReasonText(code);
       if (current === wanted) return;
       if (code === null && !isServiceReason(current)) return;
@@ -197,7 +249,11 @@ export class Executor {
     const { api, store, log } = this.d;
     const sub = await api.getItem(subitemId); // transient errors propagate → job retried
     if (!sub || sub.boardId !== SUBITEM_BOARD_ID) return { status: "ignored", reason: "wrong_board_or_missing" };
-    if (text(sub, SUB_COLS.decision) !== LABELS.approved) return { status: "ignored", reason: "not_approved" };
+    const decision = text(sub, SUB_COLS.decision);
+    // REFERRAL_TO_ALUMNI: a referral change is also processed when rejected (it creates the referrals item).
+    const referral = this.referralToAlumni && isReferralShape(sub);
+    const rejectedReferral = referral && decision === LABELS.rejected;
+    if (decision !== LABELS.approved && !rejectedReferral) return { status: "ignored", reason: "not_approved" };
     if (expectedParentId && sub.parentId !== expectedParentId) return { status: "ignored", reason: "parent_mismatch" };
     const changeId = text(sub, SUB_COLS.changeId);
     if (!changeIdPattern(this.switches).test(changeId)) {
@@ -206,6 +262,11 @@ export class Executor {
     }
 
     let claim = store.claim(changeId, subitemId, sub.parentId ?? null);
+    if (referral && !claim.acquired && claim.reason === "applied") {
+      // Already applied: a decision changed afterwards is a late flip (no write on either board).
+      const flip = await this.referralAlreadyApplied(changeId, subitemId, sub, decision);
+      if (flip) return flip;
+    }
     if (!claim.acquired && claim.reason === "applied") {
       // Safety net for created records: if the record this change created is gone, create it again.
       const missing = await this.missingCreatedRecord(changeId);
@@ -216,6 +277,14 @@ export class Executor {
     }
     if (!claim.acquired) {
       log.info("change_skipped", { changeId, reason: claim.reason });
+      if (claim.reason === "max_attempts" && this.d.maxAttemptsReason !== false) {
+        // MAX_ATTEMPTS_REASON: staff see why nothing happens any more (best effort; the outcome stays "skipped").
+        if (text(sub, SUB_COLS.sync) !== LABELS.syncFailed) {
+          await this.setSyncQuiet(subitemId, LABELS.syncFailed);
+          await this.refreshParent(sub.parentId);
+        }
+        await this.writeReasonQuiet(subitemId, "MAX_ATTEMPTS_REACHED", rejectedReferral);
+      }
       return { status: "skipped", reason: claim.reason, changeId };
     }
     const { owner, row } = claim;
@@ -228,11 +297,13 @@ export class Executor {
     }
 
     try {
-      const out = await this.run(changeId, owner, subitemId, row.phase, row.intent, row.result_item_id);
+      const out = referral
+        ? await this.runReferral(changeId, owner, subitemId, row.phase, row.intent, row.result_item_id, decision)
+        : await this.run(changeId, owner, subitemId, row.phase, row.intent, row.result_item_id);
       await this.refreshParent(sub.parentId);
       return out;
     } catch (e) {
-      return await this.handleError(e, changeId, owner, subitemId, sub.parentId);
+      return await this.handleError(e, changeId, owner, subitemId, sub.parentId, rejectedReferral);
     }
   }
 
@@ -242,6 +313,8 @@ export class Executor {
     owner: string,
     subitemId: string,
     parentId?: string,
+    /** REFERRAL_TO_ALUMNI: a rejected referral change (its reason may replace only an empty or service reason). */
+    rejectedReferral = false,
   ): Promise<Outcome> {
     const { store, log } = this.d;
     if (e instanceof LeaseLostError) {
@@ -286,12 +359,14 @@ export class Executor {
     // Detail = column/board ids only (never values); helps diagnose SCHEMA_DRIFT etc.
     const detail = e instanceof Error && e.message !== code && !(e instanceof MondayRejectedError) ? e.message : undefined;
     log.warn("change_not_applied", { changeId, state, code, detail });
+    // A change whose decision changed while it was being processed is not a failure: the parent refresh marks a rejected
+    // one בוצע, and the new decision's own job handles it (NO_LONGER_REJECTED: REFERRAL_TO_ALUMNI only).
+    const decisionMoved = code === "NO_LONGER_APPROVED" || code === "NO_LONGER_REJECTED";
     if (writeSync) {
-      // A change rejected while it was being processed is not a failure; the parent refresh marks it בוצע.
-      if (code !== "NO_LONGER_APPROVED") await this.setSyncQuiet(subitemId, LABELS.syncFailed);
+      if (!decisionMoved) await this.setSyncQuiet(subitemId, LABELS.syncFailed);
     }
     // Reason for staff, also for manual-only cases (e.g. UNMATCHED_GRADUATE) whose sync column is left alone.
-    if (code !== "NO_LONGER_APPROVED") await this.writeReasonQuiet(subitemId, code);
+    if (!decisionMoved) await this.writeReasonQuiet(subitemId, code, rejectedReferral);
     if (writeSync) await this.refreshParent(parentId);
     return { status: state, changeId, code };
   }
@@ -506,8 +581,30 @@ export class Executor {
     return this.finalizeRegistration(changeId, owner, subitemId, alumniId, plan.nationalId);
   }
 
-  /** One create, with the same lost-answer handling as ordinary creates. */
-  private async createStep(step: CreateStep, changeId: string, owner: string): Promise<string> {
+  /**
+   * Reconcile after a lost answer. lagSearch (referral creates only, review 49 finding 2): when the first search does not
+   * find the record, search again after each of REFERRAL_LAG_WAITS_MS (monday's search can lag behind a new item); the
+   * lease is renewed around each wait, so no other worker resumes the change meanwhile (a lost lease stops here).
+   * Without lagSearch: one search, exactly as before.
+   */
+  private async reconcileLostAnswer(intent: Intent, changeId: string, owner: string, lagSearch: boolean): Promise<Reconciled> {
+    const { api, store, log } = this.d;
+    let rec = await reconcile(api, intent); // ambiguity → ManualReviewError
+    if (!lagSearch) return rec;
+    const sleep = this.d.sleep ?? realSleep;
+    for (const ms of REFERRAL_LAG_WAITS_MS) {
+      if (rec.status === "applied") break;
+      log.info("referral_lost_answer_search_again", { changeId, waitMs: ms });
+      store.renew(changeId, owner);
+      await sleep(ms);
+      store.renew(changeId, owner);
+      rec = await reconcile(api, intent);
+    }
+    return rec;
+  }
+
+  /** One create, with the same lost-answer handling as ordinary creates (lagSearch: referral creates only). */
+  private async createStep(step: CreateStep, changeId: string, owner: string, lagSearch = false): Promise<string> {
     const { api, store, log } = this.d;
     try {
       return await api.createItem(step.boardId, step.name, step.values);
@@ -518,7 +615,7 @@ export class Executor {
       }
       if (e instanceof MondayUncertainError || e instanceof MondayTransientError) {
         log.warn("mutation_outcome_uncertain", { changeId });
-        const rec = await reconcile(api, createIntentOf(step)); // ambiguity → ManualReviewError
+        const rec = await this.reconcileLostAnswer(createIntentOf(step), changeId, owner, lagSearch);
         if (rec.status === "applied" && rec.itemId) return rec.itemId;
         store.clearIntent(changeId, owner);
         throw new ValidationError("MUTATION_FAILED_NOT_APPLIED");
@@ -748,6 +845,8 @@ export class Executor {
     owner: string,
     subitemId: string,
     resultItemId: string | null,
+    /** REFERRAL_TO_ALUMNI: a rejected referral change (an earlier service reason is cleared on it too). */
+    onRejected = false,
   ): Promise<Outcome> {
     const { store, log } = this.d;
     const extra = resultItemId ? { [SUB_COLS.targetRecordId]: resultItemId } : {};
@@ -762,7 +861,301 @@ export class Executor {
     store.finish(changeId, owner, "applied");
     log.info("change_applied", { changeId });
     // An earlier failure reason must not stay on a change that is now done (best effort).
-    await this.writeReasonQuiet(subitemId, null);
+    await this.writeReasonQuiet(subitemId, null, onRejected);
     return { status: "applied", changeId };
   }
+
+  // ---- refer a friend (REFERRAL_TO_ALUMNI, spec 45) -----------------------------------------------------------------
+  // A referral change = subitem target "הפניות בוגרים", technical id __new_record__, operation "הוספה" (isReferralShape).
+  // Approved: the friend becomes a new graduate on the Alumni board (ID and email from the approval app's subitem
+  //   columns, names / phone / education from the approved details, spec 46), with the registration create path's safety;
+  //   an Education record only when a department is given (stage "education", as a registration); the referrals board
+  //   is not written.
+  // Rejected: closed as "בוגר קיים" → nothing is written; otherwise the referrals item as today's approval creates it,
+  //   plus handling_status "אינו בוגר", with the same create safety. בוצע only after that item exists.
+  // Late flip: the decision recorded with the applied change (local state: the intent kind; monday: the board of the
+  //   record in text_mm90g839, or the closure label) differs from the current decision → no write, נכשל with a reason.
+
+  /** The decision a referral change was applied with, from its recorded intent; null = not known (today's handling). */
+  private appliedReferralDecision(intentJson: string | null): string | null {
+    let i: { kind?: unknown; boardId?: unknown; referralDecision?: unknown } | null;
+    try {
+      i = intentJson ? JSON.parse(intentJson) : null;
+    } catch {
+      return null;
+    }
+    if (!i || typeof i !== "object") return null;
+    if (i.kind === "referral_alumni") return LABELS.approved;
+    if (i.kind === "referral_closed" || i.referralDecision === LABELS.rejected) return LABELS.rejected;
+    // Today's approval path (switch off at the time): the referrals item was created on approval.
+    if (i.kind === "create" && i.boardId === BOARDS.referrals.id) return LABELS.approved;
+    return null;
+  }
+
+  /** Late flip: the sync column becomes נכשל with the reason; nothing else is written (the local record stays applied). */
+  private async markDecisionFlip(changeId: string, subitemId: string): Promise<Outcome> {
+    const code = "DECISION_CHANGED_AFTER_APPLIED";
+    this.d.log.warn("referral_decision_changed_after_applied", { changeId });
+    await this.setSyncQuiet(subitemId, LABELS.syncFailed);
+    await this.writeReasonQuiet(subitemId, code, true);
+    return { status: "failed", changeId, code };
+  }
+
+  /**
+   * The change is applied locally. A different current decision is a late flip. The same decision (e.g. set back after a
+   * flip marked it נכשל): the sync column shows בוצע again. null = continue with today's handling (skipped as applied).
+   */
+  private async referralAlreadyApplied(changeId: string, subitemId: string, sub: MItem, decision: string): Promise<Outcome | null> {
+    const applied = this.appliedReferralDecision(this.d.store.get(changeId)?.intent ?? null);
+    if (!applied) return null;
+    if (applied !== decision) {
+      const out = await this.markDecisionFlip(changeId, subitemId);
+      await this.refreshParent(sub.parentId);
+      return out;
+    }
+    if (text(sub, SUB_COLS.sync) === LABELS.syncFailed) {
+      await this.setSyncQuiet(subitemId, LABELS.syncDone);
+      await this.writeReasonQuiet(subitemId, null, decision === LABELS.rejected);
+      await this.refreshParent(sub.parentId);
+    }
+    return null;
+  }
+
+  private async runReferral(
+    changeId: string,
+    owner: string,
+    subitemId: string,
+    phase: string,
+    intentJson: string | null,
+    resultItemId: string | null,
+    decision: string,
+    depth = 0,
+  ): Promise<Outcome> {
+    const { api, store, log } = this.d;
+    const rejected = decision === LABELS.rejected;
+
+    if (phase === "mutated") {
+      const out = await this.finalize(changeId, owner, subitemId, resultItemId, rejected);
+      // The step done was for the other decision (it changed while the step ran): a late flip.
+      const applied = this.appliedReferralDecision(intentJson);
+      return applied && applied !== decision ? this.markDecisionFlip(changeId, subitemId) : out;
+    }
+
+    if (phase === "mutating") {
+      // Crash (or ambiguous error) after the intent was recorded: reconcile the step that was in flight.
+      if (!intentJson) throw new ManualReviewError("INTENT_MISSING");
+      const recorded = JSON.parse(intentJson);
+      let rec: Reconciled;
+      if (recorded?.kind === "referral_closed") {
+        rec = { status: "applied" }; // nothing is written for a closed referral
+      } else if (isReferralIntent(recorded)) {
+        // The Alumni step, then (spec 46, only when planned) the Education step, reconciled as resumeRegistration does.
+        // An intent without a stage (recorded before spec 46) is an Alumni-stage intent without an Education step.
+        let alumniId = recorded.alumniId ?? null;
+        rec = { status: "not_applied" };
+        if (recorded.stage !== "education") {
+          const a = await reconcile(api, recorded.alumni);
+          if (a.status === "applied" && a.itemId) {
+            alumniId = a.itemId;
+            store.rememberRegistration(alumniId, recorded.idKey, recorded.emailKey);
+            if (recorded.education) store.beginMutation(changeId, owner, { ...recorded, stage: "education", alumniId });
+          }
+        }
+        if (alumniId) {
+          // monday knows this referral's Alumni record before anything else (a retry adopts it).
+          await this.controlWrite(SUBITEM_BOARD_ID, subitemId, { [SUB_COLS.targetRecordId]: alumniId });
+          const e: Reconciled = recorded.education ? await reconcile(api, recorded.education) : { status: "applied" };
+          if (e.status === "applied") rec = { status: "applied", itemId: alumniId };
+        }
+        // Not applied (no Alumni record, or the Education create not found): validate again below, where the Alumni
+        // record is adopted from text_mm90g839 and an identical Education record is adopted instead of created.
+      } else {
+        rec = await reconcile(api, recorded as Intent); // the referrals item (rejection, or today's approval path)
+      }
+      log.info("reconciled", { changeId, result: rec.status });
+      if (rec.status === "applied") {
+        store.setMutated(changeId, owner, rec.itemId ?? null);
+        return this.runReferral(changeId, owner, subitemId, "mutated", intentJson, rec.itemId ?? null, decision, depth);
+      }
+      if (depth >= 1) throw new ManualReviewError("RETRY_AFTER_RECONCILE_EXHAUSTED");
+      store.clearIntent(changeId, owner);
+      return this.runReferral(changeId, owner, subitemId, "validating", null, null, decision, depth + 1);
+    }
+
+    // validating
+    await this.d.schema.assertControlLabels();
+    await this.d.schema.assertTechnicalColumns();
+    await this.d.schema.assertReferralColumns(rejected ? "rejected" : "approved");
+    return rejected ? this.runReferralRejection(changeId, owner, subitemId) : this.runReferralApproval(changeId, owner, subitemId);
+  }
+
+  /** Re-reads the subitem and parent: the decision must still be the job's, and the change a referral (parseChange). */
+  private async loadReferral(subitemId: string, decision: string): Promise<{ req: ChangeRequest; details: ReferralDetails }> {
+    const { api } = this.d;
+    const sub = await api.getItem(subitemId);
+    if (!sub || text(sub, SUB_COLS.decision) !== decision)
+      throw new ValidationError(decision === LABELS.approved ? "NO_LONGER_APPROVED" : "NO_LONGER_REJECTED");
+    if (!sub.parentId) throw new ValidationError("PARENT_MISSING");
+    const parent = await api.getItem(sub.parentId);
+    if (!parent || parent.boardId !== PARENT_BOARD_ID) throw new ValidationError("PARENT_NOT_FOUND");
+    const req = parseChange(sub, parent, this.switches);
+    if (req.op !== "create" || req.board.key !== "referrals" || !isReferralShape(sub)) throw new ValidationError("NOT_A_REFERRAL");
+    return { req, details: referralDetails(sub) };
+  }
+
+  /**
+   * Late flip without the local record: the record in text_mm90g839 (written when the change was applied) is on the
+   * other decision's board: the Alumni board for a rejection, the referrals board for an approval.
+   */
+  private async createdForOtherDecision(details: ReferralDetails, decision: string): Promise<boolean> {
+    if (!details.targetRecordId) return false;
+    const item = await this.d.api.getItem(details.targetRecordId);
+    const other = decision === LABELS.approved ? BOARDS.referrals.id : BOARDS.alumni.id;
+    return !!item && item.boardId === other;
+  }
+
+  private async runReferralApproval(changeId: string, owner: string, subitemId: string): Promise<Outcome> {
+    const { store, log } = this.d;
+    const loaded = await this.loadReferral(subitemId, LABELS.approved);
+    const { req, details } = loaded;
+    // Closed as an existing graduate (a rejection), or its referrals item exists: the decision changed after it was applied.
+    if (details.closed || (await this.createdForOtherDecision(details, LABELS.approved)))
+      throw new ValidationError("DECISION_CHANGED_AFTER_APPLIED");
+    // Spec 46: the approved details are needed as much as the ID and the email (missing or not parseable: the same reason).
+    if (!details.friendId || !details.friendEmail || !details.approved) throw new ValidationError("REFERRAL_DETAILS_MISSING");
+    const nationalId = referralFriendId(details.friendId);
+    // The registration path's locks: the friend's ID on the Alumni board, the email (hashed), and the ID on the
+    // Education board when an Education record is planned (spec 46).
+    const locks = [`${BOARDS.alumni.id}:${nationalId}`, `email:${registrationEmailKey(details.friendEmail)}`];
+    if (details.approved.department) locks.push(`${BOARDS.education.id}:${nationalId}`);
+    for (const key of locks) {
+      if (!store.acquireLock(key, changeId)) {
+        log.info("target_busy", { changeId });
+        throw new DeferredError("TARGET_BUSY");
+      }
+    }
+    const plan = await buildReferralPlan(req, this.d, details, (idKey, emailKey) => store.registeredRecords(idKey, emailKey));
+    store.renew(changeId, owner);
+
+    await this.setSync(subitemId, LABELS.syncRunning);
+    await this.refreshParent(req.parentId);
+    // Last look before the irreversible step: still approved, with the values the plan was built from?
+    this.assertReferralUnchanged(changeId, loaded, await this.loadReferral(subitemId, LABELS.approved), LABELS.approved);
+
+    // Recorded also when the record is adopted, so the local state knows this change was applied as an approval.
+    store.beginMutation(changeId, owner, referralIntent(plan, "alumni", null));
+    let alumniId = plan.adoptedAlumniId ?? null;
+    if (alumniId) {
+      log.info("referral_alumni_adopted", { changeId, itemId: alumniId });
+    } else {
+      alumniId = await this.createStep(plan.alumni, changeId, owner, true);
+      log.info("referral_alumni_created", { changeId, itemId: alumniId });
+    }
+    // Known locally at once (a registration or referral with this ID or email right after is stopped even while the
+    // search lags), then in monday: a retry adopts this record even without the local state.
+    store.rememberRegistration(alumniId, plan.idKey, plan.emailKey);
+    // Spec 46, the registration create path's Education step: progress first in SQLite (stage "education"), then the
+    // Alumni record in monday, then the Education record (an identical one adopted instead).
+    if (plan.education) store.beginMutation(changeId, owner, referralIntent(plan, "education", alumniId));
+    await this.controlWrite(SUBITEM_BOARD_ID, subitemId, { [SUB_COLS.targetRecordId]: alumniId });
+    if (plan.education?.existingId) {
+      log.info("create_skipped_identical_exists", { itemId: plan.education.existingId, board: plan.education.boardId });
+    } else if (plan.education) {
+      const educationId = await this.createStep(plan.education, changeId, owner, true);
+      log.info("referral_education_created", { changeId, itemId: educationId });
+    }
+    store.setMutated(changeId, owner, alumniId);
+    return this.finalize(changeId, owner, subitemId, alumniId);
+  }
+
+  private async runReferralRejection(changeId: string, owner: string, subitemId: string): Promise<Outcome> {
+    const { store, log } = this.d;
+    const loaded = await this.loadReferral(subitemId, LABELS.rejected);
+    const { req, details } = loaded;
+    // The friend was added as a graduate by an applied approval: the decision changed after it was applied.
+    if (await this.createdForOtherDecision(details, LABELS.rejected)) throw new ValidationError("DECISION_CHANGED_AFTER_APPLIED");
+    if (details.closed) {
+      // Closed as an existing graduate: nothing is written on any board; the change is done.
+      store.beginMutation(changeId, owner, { kind: "referral_closed" });
+      store.setMutated(changeId, owner, null);
+      log.info("referral_closed_existing_graduate", { changeId });
+      return this.finalize(changeId, owner, subitemId, null, true);
+    }
+    if (req.op !== "create") throw new ValidationError("NOT_A_REFERRAL");
+    // Today's approval plan (referrer verified, referrer_id = the parent's ID, identical item adopted), plus the status.
+    const spec = REFERRAL_REJECT_SPEC;
+    const createReq: ChangeRequest = {
+      ...req,
+      board: spec,
+      fields: { ...req.fields, [REFERRAL_COLS.handlingStatus]: REFERRAL_LABELS.notGraduate },
+    };
+    if (!store.acquireLock(`${spec.id}:${req.nationalId}`, changeId)) {
+      log.info("target_busy", { changeId });
+      throw new DeferredError("TARGET_BUSY");
+    }
+    const plan = await buildPlan(createReq, this.d);
+    store.renew(changeId, owner);
+
+    await this.setSync(subitemId, LABELS.syncRunning);
+    await this.refreshParent(req.parentId);
+    // Last look before the irreversible step: still rejected, with the values the plan was built from?
+    this.assertReferralUnchanged(changeId, loaded, await this.loadReferral(subitemId, LABELS.rejected), LABELS.rejected);
+
+    store.beginMutation(changeId, owner, { ...intentOf(plan), referralDecision: LABELS.rejected });
+    const newId = await this.executeReconciled(plan, changeId, owner);
+    log.info("referral_rejection_item_created", { changeId, itemId: newId });
+    store.setMutated(changeId, owner, newId);
+    return this.finalize(changeId, owner, subitemId, newId, true);
+  }
+
+  /** execute() with the lost-answer handling of run(): a refusal clears the intent, an unknown outcome is reconciled. */
+  private async executeReconciled(plan: Plan, changeId: string, owner: string): Promise<string | null> {
+    const { api, store, log } = this.d;
+    try {
+      return await this.execute(plan, changeId, owner);
+    } catch (e) {
+      if (e instanceof MondayRejectedError) {
+        store.clearIntent(changeId, owner);
+        throw e;
+      }
+      if (e instanceof MondayUncertainError || e instanceof MondayTransientError) {
+        log.warn("mutation_outcome_uncertain", { changeId });
+        // Referral path only (used by the rejection): the search is repeated while it may lag (review 49 finding 2).
+        const rec = await this.reconcileLostAnswer(intentOf(plan), changeId, owner, true); // ambiguity → ManualReviewError
+        if (rec.status === "applied") return rec.itemId ?? null;
+        store.clearIntent(changeId, owner);
+        throw new ValidationError("MUTATION_FAILED_NOT_APPLIED");
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Review 49 finding 1: the last look before a referral's create also compares the values its plan was built from with
+   * the subitem as it is now (a "נסה שוב" may have rewritten them while this job ran). Changed → nothing is created; the
+   * job ends deferred (claim released before any intent, sync stays בתהליך, no attempt counted as failed), and the next
+   * run, or the newer trigger's job, plans again from the new values.
+   */
+  private assertReferralUnchanged(
+    changeId: string,
+    planned: { req: ChangeRequest; details: ReferralDetails },
+    now: { req: ChangeRequest; details: ReferralDetails },
+    decision: string,
+  ) {
+    if (referralInputs(planned, decision) === referralInputs(now, decision)) return;
+    this.d.log.info("referral_values_changed", { changeId });
+    throw new DeferredError("REFERRAL_VALUES_CHANGED");
+  }
+}
+
+/**
+ * The values a referral's plan is built from. Approval: the referrer's ID (parent), the friend's ID and email, the approved
+ * details and the closure. Rejection: the referrer's ID, the portal's referral fields and the closure.
+ */
+function referralInputs(r: { req: ChangeRequest; details: ReferralDetails }, decision: string): string {
+  const { req, details } = r;
+  const fields = "fields" in req ? req.fields : null;
+  return decision === LABELS.approved
+    ? JSON.stringify([req.nationalId, details.friendId, details.friendEmail, details.approved, details.closed])
+    : JSON.stringify([req.nationalId, fields, details.closed]);
 }

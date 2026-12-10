@@ -14,6 +14,8 @@ import {
   OPT_OUT_MARKER,
   PARENT_BOARD_ID,
   PARENT_COLS,
+  REFERRAL_COLS,
+  REFERRAL_LABELS,
   SUBITEM_BOARD_ID,
   SUB_COLS,
   BOARDS,
@@ -21,7 +23,7 @@ import {
   type BoardSpec,
 } from "../mapping/boards";
 import { normText } from "../mapping/convert";
-import { isPassportLikeId, isValidIsraeliId } from "../mapping/registration";
+import { DEPARTMENTS, DEPARTMENT_OTHER, isPassportLikeId, isValidIsraeliId } from "../mapping/registration";
 
 /** Change ids of ordinary requests: CHG-REQ-<letters/digits>-NNN (the only pattern when REGISTRATION_APPLY is false). */
 export const CHANGE_ID_RE = /^CHG-(REQ-[A-Z0-9]+)-(\d{3,})$/;
@@ -189,6 +191,91 @@ function parseRegistration(sub: MItem, parent: MItem, changeId: string, extReqId
     targetRecordId,
     op: "register",
     fields,
+  };
+}
+
+/**
+ * A refer-a-friend change (REFERRAL_TO_ALUMNI), recognized from the subitem alone: target "הפניות בוגרים", technical id
+ * __new_record__, operation "הוספה" (the shape the portal writes for each friend). parseChange checks the rest.
+ */
+export function isReferralShape(sub: MItem): boolean {
+  return (
+    sub.boardId === SUBITEM_BOARD_ID &&
+    text(sub, SUB_COLS.targetBoard) === BOARDS.referrals.targetLabel &&
+    text(sub, SUB_COLS.techField) === NEW_RECORD_MARKER &&
+    text(sub, SUB_COLS.operation) === LABELS.opCreate
+  );
+}
+
+/**
+ * The approved details (spec 46, REFERRAL_COLS.approvedDetails), normalized. Empty string = not given. first and last are
+ * never empty. department is one of the listed Shenkar departments or "אחר" (then departmentOther is not empty); year is
+ * 4 digits whenever a department is given (without a department the year is not used and not checked).
+ */
+export interface ApprovedReferral {
+  first: string;
+  last: string;
+  phone: string;
+  year: string;
+  department: string;
+  departmentOther: string;
+}
+
+const MAX_DETAILS_CHARS = 5_000;
+const LISTED_DEPARTMENTS = new Set(Object.values(DEPARTMENTS).flat());
+
+/**
+ * Parses the approved-details JSON: {"v":1,"first","last","phone","year","department","departmentOther"}. A missing or
+ * null key, or an empty text, means "not given". null = missing or not parseable (the approval fails with
+ * REFERRAL_DETAILS_MISSING). Unknown keys are ignored; a version other than 1 is refused.
+ */
+export function parseApprovedDetails(raw: string): ApprovedReferral | null {
+  if (!raw.trim() || raw.length > MAX_DETAILS_CHARS) return null;
+  let o: unknown;
+  try {
+    o = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  const rec = o as Record<string, unknown>;
+  if (rec.v !== undefined && rec.v !== 1) return null;
+  const out: Partial<ApprovedReferral> = {};
+  for (const key of ["first", "last", "phone", "year", "department", "departmentOther"] as const) {
+    const v = rec[key];
+    if (v === undefined || v === null) out[key] = "";
+    else if (typeof v === "string") out[key] = normText(v);
+    else return null;
+  }
+  const d = out as ApprovedReferral;
+  if (!d.first || !d.last) return null;
+  if (d.department) {
+    if (d.department === DEPARTMENT_OTHER ? !d.departmentOther : !LISTED_DEPARTMENTS.has(d.department)) return null;
+    if (d.year && !/^\d{4}$/.test(d.year)) return null;
+  }
+  return d;
+}
+
+/** What the approval app wrote on a referral subitem: the friend's ID and email (raw text), and the closure label. */
+export interface ReferralDetails {
+  friendId: string;
+  friendEmail: string;
+  closed: boolean;
+  /** text_mm90g839: the record this change created on an earlier run (Alumni on approval, referrals on rejection). */
+  targetRecordId?: string;
+  /** Spec 46: the approved details; null = the column is empty or not parseable. Used only on an approval. */
+  approved: ApprovedReferral | null;
+}
+
+export function referralDetails(sub: MItem): ReferralDetails {
+  const targetRecordId = text(sub, SUB_COLS.targetRecordId) || undefined;
+  if (targetRecordId !== undefined && !TARGET_ID_RE.test(targetRecordId)) throw new ValidationError("INVALID_TARGET_ID");
+  return {
+    friendId: text(sub, REFERRAL_COLS.friendId),
+    friendEmail: normText(text(sub, REFERRAL_COLS.friendEmail)),
+    closed: text(sub, REFERRAL_COLS.closure) === REFERRAL_LABELS.closure,
+    targetRecordId,
+    approved: parseApprovedDetails(text(sub, REFERRAL_COLS.approvedDetails)),
   };
 }
 

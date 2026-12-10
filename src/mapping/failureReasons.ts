@@ -28,6 +28,14 @@ const TEXTS: Record<string, string> = {
   REGISTRATION_RECORD_WRONG_BOARD: REGISTRATION_RECORD,
   REGISTRATION_RECORD_MISMATCH: REGISTRATION_RECORD,
   UNMATCHED_GRADUATE: "בקשה של בוגר שלא זוהה. יש לטפל בה ידנית.",
+  // refer a friend (REFERRAL_TO_ALUMNI)
+  REFERRAL_DETAILS_MISSING: "יש לאשר את ההפניה מאפליקציית האישורים (חסרים ת.ז., מייל או פרטים מאושרים).",
+  DECISION_CHANGED_AFTER_APPLIED: "ההחלטה שונתה אחרי הביצוע. לא בוצע שינוי נוסף.",
+  NO_LONGER_REJECTED: "השינוי כבר אינו דחוי, ולכן לא בוצע.",
+  // attempts used up (MAX_ATTEMPTS_REASON)
+  MAX_ATTEMPTS_REACHED: "הגיע מספר הניסיונות המרבי. יש לטפל ידנית.",
+  // a deferral (review 49 finding 1); not written by the executor today, kept like TARGET_BUSY so every code has a text
+  REFERRAL_VALUES_CHANGED: "פרטי ההפניה שונו בזמן הביצוע. השינוי יבוצע אוטומטית בהמשך עם הפרטים החדשים.",
   // graduate and target record
   GRADUATE_NOT_FOUND: "לא נמצא בוגר פעיל עם תעודת הזהות של הבקשה. יש לבדוק את רשומת הבוגר.",
   GRADUATE_AMBIGUOUS: "נמצא יותר מבוגר אחד עם אותה תעודת זהות. יש לאחד את הרשומות ואז לאשר שוב.",
@@ -96,6 +104,7 @@ const TEXTS: Record<string, string> = {
   INTERNAL_ERROR: INTERNAL,
   NOT_A_REGISTRATION: INTERNAL,
   REGISTRATION_NOT_PLANNED_HERE: INTERNAL,
+  NOT_A_REFERRAL: INTERNAL,
   // monday refused the write (MONDAY_REJECTED_<monday code>)
   MONDAY_REJECTED_ColumnValueException: "monday סירב לערך באחת העמודות (למשל תווית חסרה). יש לבדוק את הערכים והלוח, ואז לאשר שוב.",
   MONDAY_REJECTED_USER_UNAUTHORIZED: "לחשבון של שירות העדכונים אין הרשאה ללוח. יש לפנות לתמיכה הטכנית.",

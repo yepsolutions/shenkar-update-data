@@ -1,6 +1,14 @@
 import type { ColumnDef, MondayApi } from "../domain";
 import { ValidationError } from "../errors";
-import { BOARDS, REQUIRED_CONTROL_LABELS, SUBITEM_BOARD_ID, SUB_COLS, type BoardSpec } from "../mapping/boards";
+import {
+  BOARDS,
+  REFERRAL_COLS,
+  REFERRAL_LABELS,
+  REQUIRED_CONTROL_LABELS,
+  SUBITEM_BOARD_ID,
+  SUB_COLS,
+  type BoardSpec,
+} from "../mapping/boards";
 
 /**
  * Verifies the backend's declared column mapping against the live board schema and exposes
@@ -58,6 +66,35 @@ export class SchemaGuard {
     const cols = await this.columns(SUBITEM_BOARD_ID);
     for (const id of [SUB_COLS.techField, SUB_COLS.changeJson]) {
       if (cols.get(id)?.type !== "text") throw new ValidationError("SCHEMA_DRIFT", `technical column ${id}`);
+    }
+  }
+
+  /**
+   * REFERRAL_TO_ALUMNI: the new columns and labels must exist with the expected types, or the change fails closed
+   * (SCHEMA_DRIFT) before anything is written. Subitem: friend ID and email (text), closure (status with "בוגר קיים").
+   * Approval: subitem approved details (long_text, spec 46) and Alumni referrer column (text). Rejection: referrals
+   * handling_status (status with "אינו בוגר").
+   */
+  async assertReferralColumns(decision: "approved" | "rejected"): Promise<void> {
+    const sub = await this.columns(SUBITEM_BOARD_ID);
+    for (const id of [REFERRAL_COLS.friendId, REFERRAL_COLS.friendEmail]) {
+      if (sub.get(id)?.type !== "text") throw new ValidationError("SCHEMA_DRIFT", `referral column ${id}`);
+    }
+    const hasLabel = (col: ColumnDef | undefined, label: string) =>
+      col?.type === "status" && (col.labels ?? []).some((l) => l.label === label);
+    if (!hasLabel(sub.get(REFERRAL_COLS.closure), REFERRAL_LABELS.closure))
+      throw new ValidationError("SCHEMA_DRIFT", `referral column ${REFERRAL_COLS.closure}`);
+    if (decision === "approved") {
+      // Spec 46: the approved details (read only on an approval).
+      if (sub.get(REFERRAL_COLS.approvedDetails)?.type !== "long_text")
+        throw new ValidationError("SCHEMA_DRIFT", `referral column ${REFERRAL_COLS.approvedDetails}`);
+      const alumni = await this.columns(BOARDS.alumni.id);
+      if (alumni.get(REFERRAL_COLS.referrerId)?.type !== "text")
+        throw new ValidationError("SCHEMA_DRIFT", `referral column ${REFERRAL_COLS.referrerId}`);
+    } else {
+      const referrals = await this.columns(BOARDS.referrals.id);
+      if (!hasLabel(referrals.get(REFERRAL_COLS.handlingStatus), REFERRAL_LABELS.notGraduate))
+        throw new ValidationError("SCHEMA_DRIFT", `referral column ${REFERRAL_COLS.handlingStatus}`);
     }
   }
 

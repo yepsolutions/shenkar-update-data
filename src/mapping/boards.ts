@@ -61,6 +61,32 @@ export const LABELS = {
   unmatchedTarget: "בקשת זיהוי",
 } as const;
 
+/**
+ * Refer-a-friend approval (REFERRAL_TO_ALUMNI, spec 45). Board column ids from the owner, not checked live; each is
+ * checked against the live schema before use and a missing column or label fails the change (SCHEMA_DRIFT).
+ */
+export const REFERRAL_COLS = {
+  /** Subitem "ת.ז. חבר/ה" (text): the friend's national ID, written by the approval app. */
+  friendId: "text_mm9xcf6x",
+  /** Subitem "דוא"ל חבר/ה" (text): the friend's email, written by the approval app (id confirmed by the owner). */
+  friendEmail: "text_mm9xv78",
+  /** Subitem "סגירת הפניה" (status): label CLOSURE_LABEL = the friend is already a graduate; nothing is written. */
+  closure: "color_mm9xfgn1",
+  /**
+   * Subitem "פרטים מאושרים" (long_text, spec 46): the details the approval app approved, as JSON
+   * {"v":1,"first","last","phone","year","department","departmentOther"}; read only on an approved referral.
+   */
+  approvedDetails: "long_text_mm9xtrbq",
+  /** Alumni "ת.ז. בוגר מפנה" (text): the referrer's national ID, written only when a friend is created. */
+  referrerId: "text_mm9xezb8",
+  /** Referrals "סטטוס טיפול" (status): written only on a rejected referral's item, with NOT_GRADUATE_LABEL. */
+  handlingStatus: "handling_status",
+} as const;
+export const REFERRAL_LABELS = {
+  closure: "בוגר קיים",
+  notGraduate: "אינו בוגר",
+} as const;
+
 export const NEW_RECORD_MARKER = "__new_record__";
 export const GROUPED_MARKER = "__grouped_update__";
 export const DELETE_MARKER = "__delete_record__";
@@ -249,6 +275,27 @@ export const ROLES: Readonly<CompanyBoardSpec> = {
   sourceColumn: "text_mm9w8zfh",
 };
 export const ROLE_SOURCE_PORTAL = "פורטל";
+
+/**
+ * REFERRAL_TO_ALUMNI: the Alumni columns an approved referral writes. A separate spec so the referrer column is never in
+ * the Alumni "writable" list that portal changes use (a portal update can never change it).
+ */
+export const REFERRAL_ALUMNI_SPEC: BoardSpec = {
+  ...BOARDS.alumni,
+  writable: {
+    first_name: "text",
+    last_name: "text",
+    mobile: "phone", // spec 46: only when the approved details give a phone
+    email_main: "email",
+    [REFERRAL_COLS.referrerId]: "text",
+  },
+};
+
+/** REFERRAL_TO_ALUMNI: the referrals board as a rejected referral writes it: today's columns plus handling_status. */
+export const REFERRAL_REJECT_SPEC: BoardSpec = {
+  ...BOARDS.referrals,
+  writable: { ...BOARDS.referrals.writable, [REFERRAL_COLS.handlingStatus]: "status" },
+};
 
 export const boardByLabel = (label: string): BoardSpec | undefined =>
   Object.values(BOARDS).find((b) => b.targetLabel === label);

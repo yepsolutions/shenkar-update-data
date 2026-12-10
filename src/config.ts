@@ -71,6 +71,20 @@ const schema = z.object({
    * and mobile into the existing record, each only where the record's field is empty. "false" = as before (email only).
    */
   REGISTRATION_LINK_FILL_EMPTY: onByDefault(),
+  /**
+   * Switch, on by default (spec 45): an approved referral creates the friend as a new graduate on the Alumni board (ID and
+   * email from the approval app's subitem columns; names, phone and an Education record when a department is given from
+   * its approved details, spec 46), a rejected one creates the referrals item with handling_status
+   * "אינו בוגר" (nothing when closed as "בוגר קיים"), and a decision changed after it was applied writes nothing.
+   * "false" = previous behaviour exactly (approval creates the referrals item; rejection writes nothing).
+   */
+  REFERRAL_TO_ALUMNI: onByDefault(),
+  /**
+   * Switch, on by default (review 49 finding 5): a change that is skipped because its attempts are used up (MAX_ATTEMPTS)
+   * gets sync נכשל and the reason MAX_ATTEMPTS_REACHED in "סיבת דחייה" (any change the executor processes: ordinary
+   * changes, registrations, approved and rejected referrals). "false" = previous behaviour (skipped, nothing written).
+   */
+  MAX_ATTEMPTS_REASON: onByDefault(),
 });
 
 export type Config = z.infer<typeof schema>;

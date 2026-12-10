@@ -1,7 +1,8 @@
-import { text, type MondayApi } from "../domain";
+import { text, type MItem, type MondayApi } from "../domain";
 import type { Logger } from "../logger";
 import { LABELS, PARENT_BOARD_ID, PARENT_COLS, SUBITEM_BOARD_ID, SUB_COLS } from "../mapping/boards";
 import type { Store } from "../store/store";
+import { isReferralShape } from "../validation/change";
 
 /**
  * Parent application status (color_mm9085gm) from each subitem's decision (color_mm90s5mz) and sync status (color_mm90k1tq).
@@ -61,6 +62,12 @@ export interface ParentSyncOptions {
   ruleV2?: boolean;
   /** For parent_status_label_fallback (ids only). */
   log?: Logger;
+  /**
+   * REFERRAL_TO_ALUMNI; only exactly true: a rejected referral change is work (it creates the referrals item), so it is not
+   * marked בוצע here (the executor does that once the item exists) and it counts like an approved change in the rule.
+   * false/absent = as before.
+   */
+  referralToAlumni?: boolean;
 }
 
 /** One calculation from CURRENT monday state; writes only if the parent label differs. Returns the label. */
@@ -72,9 +79,12 @@ export async function syncParentOnce(
 ): Promise<string | null> {
   const [parent, subs] = await Promise.all([api.getItem(parentId), api.listSubitems(parentId)]);
   if (!parent || parent.boardId !== PARENT_BOARD_ID) return null;
+  const rejectedReferral = (s: MItem) =>
+    opts.referralToAlumni === true && text(s, SUB_COLS.decision) === LABELS.rejected && isReferralShape(s);
   // Rejected subitems are never executed: mark them בוצע (also backfills older rejected ones). Only the sync
   // column of REJECTED subitems is written; approved/pending subitems are never touched here.
   for (const sub of subs) {
+    if (rejectedReferral(sub)) continue; // REFERRAL_TO_ALUMNI: the executor marks it בוצע once its item exists
     if (text(sub, SUB_COLS.decision) === LABELS.rejected && text(sub, SUB_COLS.sync) !== LABELS.syncDone) {
       await api.changeColumns(SUBITEM_BOARD_ID, sub.id, { [SUB_COLS.sync]: { label: LABELS.syncDone } });
       sub.columns[SUB_COLS.sync] = { type: "status", text: LABELS.syncDone, value: null };
@@ -84,7 +94,12 @@ export async function syncParentOnce(
     liveLabels ??
     ((await api.getBoardColumns(PARENT_BOARD_ID)).find((c) => c.id === PARENT_COLS.application)?.labels ?? []).map((l) => l.label);
   const derive = opts.ruleV2 === true ? deriveApplicationStatusV2 : deriveApplicationStatus;
-  const wanted = derive(subs.map((s) => ({ decision: text(s, SUB_COLS.decision), sync: text(s, SUB_COLS.sync) })));
+  const wanted = derive(
+    subs.map((s) => ({
+      decision: rejectedReferral(s) ? LABELS.approved : text(s, SUB_COLS.decision),
+      sync: text(s, SUB_COLS.sync),
+    })),
+  );
   let label = resolveParentLabel(wanted, labels);
   if (!label && wanted === LABELS.appFailed) {
     // The label נכשל is new on the live column: until the owner adds it, write בתהליך as before and never throw.
@@ -112,6 +127,8 @@ export class ParentStatusSync {
     private readonly log: Logger,
     /** PARENT_STATUS_RULE_V2 (the caller resolves the switch; false = the previous rule exactly). */
     private readonly ruleV2 = false,
+    /** REFERRAL_TO_ALUMNI (the caller resolves the switch; false = as before). */
+    private readonly referralToAlumni = false,
   ) {}
 
   async refresh(parentId: string | undefined | null): Promise<void> {
@@ -134,7 +151,11 @@ export class ParentStatusSync {
       try {
         while (this.store.takeParentDirty(parentId)) {
           try {
-            const label = await syncParentOnce(this.api, parentId, undefined, { ruleV2: this.ruleV2, log: this.log });
+            const label = await syncParentOnce(this.api, parentId, undefined, {
+              ruleV2: this.ruleV2,
+              log: this.log,
+              referralToAlumni: this.referralToAlumni,
+            });
             this.log.info("parent_status_synced", { parentId, label });
           } catch (e) {
             this.store.markParentDirty(parentId); // keep for the sweeper
