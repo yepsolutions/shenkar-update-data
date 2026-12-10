@@ -299,6 +299,8 @@ export interface EmailLinkPlan {
   value: unknown;
   /** The record's main email is already this one (a repeat, or a run resumed after the write): nothing to write. */
   done: boolean;
+  /** The record as found by the check (in memory only; for REGISTRATION_LINK_FILL_EMPTY / REGISTRATION_LINK_EDUCATION). */
+  record: MItem;
 }
 
 /** The forms of a registration's ID on the board: both Israeli forms, or a passport-like value exactly. */
@@ -346,7 +348,7 @@ export async function buildEmailLinkPlan(
   const { monday } = await convertField(deps, alumni, "email_main", req.fields.email_main);
   const idKey = registrationIdKey(req.nationalId);
   const emailKey = registrationEmailKey(req.fields.email_main);
-  const base = { nationalId: req.nationalId, forms, idKey, emailKey, alumniId: record.id, value: monday };
+  const base = { nationalId: req.nationalId, forms, idKey, emailKey, alumniId: record.id, value: monday, record };
   if (state === "linked") return { ...base, done: true };
   const local = registered?.(idKey, emailKey) ?? { byId: [], byEmail: [] };
   if ((await findAlumniByEmail(deps.api, req.fields.email_main)).some((i) => i.id !== record.id && i.state === "active"))
@@ -360,7 +362,108 @@ export async function buildEmailLinkPlan(
 export function emailLinkIntent(plan: EmailLinkPlan) {
   return { kind: "link_email" as const, nationalId: plan.nationalId, alumniId: plan.alumniId, emailKey: plan.emailKey };
 }
-export type EmailLinkIntent = ReturnType<typeof emailLinkIntent>;
+/**
+ * The same intent, recorded again before each later step of the link path: "fill" (REGISTRATION_LINK_FILL_EMPTY) and
+ * "education" (REGISTRATION_LINK_EDUCATION, with the create intent so a lost answer or a crash is reconciled as in the
+ * create path). Ids and hashes only.
+ */
+export type EmailLinkIntent = ReturnType<typeof emailLinkIntent> & {
+  stage?: "fill" | "education";
+  education?: ReturnType<typeof createIntentOf>;
+};
+
+// ---- link path extras: Education record and empty fields (REGISTRATION_LINK_EDUCATION, REGISTRATION_LINK_FILL_EMPTY) ----
+
+/** The Alumni columns the create path writes from the request, apart from email_main (which keeps its own logic). */
+export const LINK_FILL_COLUMNS = ["first_name", "last_name", "mobile"] as const;
+
+export interface LinkFillValue {
+  monday: unknown;
+  comparable: string;
+  type: string;
+}
+
+export interface LinkExtrasPlan {
+  /** Converted request values for the record's fields that were empty at the check (written only if still empty). */
+  fill?: Record<string, LinkFillValue>;
+  /** The Education record to create, linked to the record's ID as stored on it. */
+  education?: CreateStep;
+  /** Why no Education record is created although the switch is on. */
+  educationSkipped?: "existing" | "no_data";
+}
+
+const isEmptyColumn = (item: MItem, column: string, type: string) => comparableOfItem(type, item.columns[column]) === "";
+
+/** The record's fields to fill: those the create path writes, the request supplies, and the record has empty. */
+export function linkFillValues(record: MItem, fill: Record<string, LinkFillValue>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [column, v] of Object.entries(fill)) if (isEmptyColumn(record, column, v.type)) out[column] = v.monday;
+  return out;
+}
+
+/** Active Education records of these ID forms whose institution (dropdown) includes the Shenkar label. */
+async function hasShenkarEducation(api: MondayApi, forms: string[]): Promise<boolean> {
+  const spec = BOARDS.education;
+  for (const form of forms) {
+    for (const i of await api.findItemsByColumn(spec.id, spec.ownerColumn, form)) {
+      if (i.boardId !== spec.id || i.state !== "active" || !forms.includes(ownerText(i, spec.ownerColumn))) continue;
+      const labels = (i.columns.institution?.text ?? "").split(",").map((l) => l.trim());
+      if (labels.includes(SHENKAR_INSTITUTION)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Built after the link check, before anything is written, only for the switches that are on (both off: no monday call).
+ * - fill: each of LINK_FILL_COLUMNS that the request supplies and the record has empty, converted as the create path
+ *   converts it (a bad value fails here, before any write; a value that would not be written is not checked).
+ * - education: the create path's Education values (educationFields, same department rule), owner = the ID as the record
+ *   stores it (the form the graduate's other records use). None when the request has no education data (only the
+ *   institution would be written) or when the graduate already has an active Education record at Shenkar (any ID form).
+ */
+export async function buildLinkExtras(
+  req: ChangeRequest,
+  deps: PlanDeps & { registrationDepartmentOther?: boolean },
+  plan: EmailLinkPlan,
+  on: { education: boolean; fill: boolean },
+): Promise<LinkExtrasPlan> {
+  if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
+  const out: LinkExtrasPlan = {};
+  const f = req.fields;
+  if (on.fill) {
+    const fill: Record<string, LinkFillValue> = {};
+    for (const column of LINK_FILL_COLUMNS) {
+      const raw = f[column];
+      if (!raw) continue;
+      const def = await deps.schema.writableColumn(BOARDS.alumni, column);
+      if (!isEmptyColumn(plan.record, column, def.type)) continue;
+      const c = await convertField(deps, BOARDS.alumni, column, raw);
+      fill[column] = { monday: c.monday, comparable: c.comparable, type: c.def.type };
+    }
+    out.fill = fill;
+  }
+  if (on.education) {
+    const education = BOARDS.education;
+    const values = educationFields(f, deps.registrationDepartmentOther !== false);
+    if (Object.keys(values).every((k) => k === "institution")) {
+      out.educationSkipped = "no_data";
+    } else {
+      await deps.schema.assertOwnerColumn(education);
+      if (await hasShenkarEducation(deps.api, plan.forms)) {
+        out.educationSkipped = "existing";
+      } else {
+        const name = req.alumniName || `${f.first_name} ${f.last_name}`;
+        const owner = ownerText(plan.record, BOARDS.alumni.ownerColumn);
+        const step = await buildCreate(deps, education, values, owner, name, true);
+        // An identical record is a Shenkar one, so it was found above; kept as a second guard.
+        if (step.existingId) out.educationSkipped = "existing";
+        else out.education = step;
+      }
+    }
+  }
+  return out;
+}
 
 export function isEmailLinkIntent(v: unknown): v is EmailLinkIntent {
   return !!v && typeof v === "object" && (v as { kind?: unknown }).kind === "link_email";

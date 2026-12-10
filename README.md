@@ -108,11 +108,30 @@ sign-in with a national ID sends a person whose record has no email at all to th
 email). Before the duplicate checks of step 2: if the request's ID is on exactly one active Alumni record (both ID forms;
 a passport-like ID, 5–20 capital letters/digits, exactly), its `email_main` and `email_extra` are both empty, and the
 email is on no other active record (search and the local list), the request's email is written into that record's
-`email_main` and the change ends `בוצע` (parent `alumni_id` = the ID; no Education record, `text_mm90g839` not written).
+`email_main` and the change ends `בוצע` (parent `alumni_id` = the ID; `text_mm90g839` not written; the two steps below
+add the Education record and the empty fields).
 The record is read again right before the write: another email there by then ⇒ `GRADUATE_EMAIL_ADDED`. Its main email
 already this one (a repeat or a resumed run) ⇒ `בוצע` with no write. Anything else follows the rules above
 (`GRADUATE_ALREADY_EXISTS`, `EMAIL_IN_USE`, a new graduate); a passport-like ID never creates one (`INVALID_NATIONAL_ID`, or
 `GRADUATE_ALREADY_EXISTS` when records carry it). `REGISTRATION_LINK_EMPTY_EMAIL=false` = the previous behaviour exactly.
+
+Two more steps of that link, each with its own switch (on by default; both need `REGISTRATION_LINK_EMPTY_EMAIL`), planned
+and converted before anything is written (a bad value or a missing label fails first, as in the create path):
+* `REGISTRATION_LINK_FILL_EMPTY`: after the email, the request's `first_name`, `last_name` and `mobile` (the Alumni
+  columns the create path writes, apart from the email) are written into the record, each **only where the record's
+  field is empty**; a value is never overwritten, `national_id` is never written. A value that would not be written is
+  not checked.
+* `REGISTRATION_LINK_EDUCATION`: then the Education record is created from the request exactly as for a new graduate
+  (`educationFields`, the same department rule), with `alumni_id` = the ID as the record stores it. None when the graduate
+  already has an active Education record whose institution is Shenkar (any ID form; logged `link_education_skipped_existing`),
+  and none when the request has no education data (no department and no 4-digit year). If the create fails, the change
+  ends `נכשל` with its reason (email and fields stay written); approving again completes it.
+* Repeats and crashes: the intent is recorded before each step (stage `fill` / `education`, hashes and ids only). A run
+  resumed after a crash validates again from monday: the email is then already linked, filled fields are no longer
+  empty, and a created Education record is a Shenkar one, so nothing is written twice; a crash or lost answer right
+  after the Education create is reconciled first, as in the create path. `text_mm90g839` stays unwritten (a re-run would
+  otherwise take the create path).
+* Either switch `false` = that step is skipped, as before; both `false` = the email-only link exactly as before.
 
 Limits: monday's search can lag behind a just-created item. If a create's answer is lost and the search does not show the
 new record yet, the change ends `MUTATION_FAILED_NOT_APPLIED`; approving again then stops with `GRADUATE_ALREADY_EXISTS`
@@ -159,10 +178,24 @@ Concurrency: refreshes are serialized per parent by a durable leased lock + dirt
 until no newer request arrived, so a stale calculation can never be the last write. A failed parent update never affects the subitem
 result: the parent stays dirty and the worker's periodic sweep retries it.
 
+**New rule (`PARENT_STATUS_RULE_V2`, on by default; `false` = the rule above exactly).** Rejected subitems are still marked
+`בוצע` first and otherwise do not count. Then, in this order:
+
+* no subitems → `טרם הוחל`
+* an approved subitem whose sync is not final (empty, `טרם בוצע`, `בתהליך`) → `בתהליך` (queued or running)
+* else an approved subitem `נכשל` → `נכשל` (a **new label**: the owner adds it to `סטאטוס החלה`; while it is missing,
+  `בתהליך` is written and `parent_status_label_fallback` is logged, never an error)
+* else a subitem with no final decision (neither approved nor rejected) → `טרם הוחל`
+* else → `הושלם`
+
+With it on, a decision that was cleared (no label) also refreshes the parent via the webhook, like `נדחה` / `ממתין לאישור`.
+The parent is refreshed after every change that ends: applied, failed (every code that writes `נכשל`, manual review
+included), rejected or reset. A manual-only case (`UNMATCHED_GRADUATE`) writes no sync status and does not refresh it, as before.
+
 ## Environment
 See `.env.example`. Required: `MONDAY_API_TOKEN`. Optional switches `REGISTRATION_APPLY`, `REGISTRATION_LINK_EMPTY_EMAIL`, `REFERRAL_APPLY`, `FAILURE_REASON_WRITE`,
-`COMPANY_BOARD_SYNC`, `ROLE_BOARD_SYNC` and `REGISTRATION_DEPARTMENT_OTHER`
-(each on when unset or empty; `false` turns it off; any other value is refused at start-up).
+`COMPANY_BOARD_SYNC`, `ROLE_BOARD_SYNC`, `REGISTRATION_DEPARTMENT_OTHER`, `PARENT_STATUS_RULE_V2`, `REGISTRATION_LINK_EDUCATION`
+and `REGISTRATION_LINK_FILL_EMPTY` (each on when unset or empty; `false` turns it off; any other value is refused at start-up).
 `COMPANY_BOARD_SYNC` / `ROLE_BOARD_SYNC`: after an approved career change that set a company / a job title is applied
 (`בוצע`), the name is added to the companies board (`COMPANIES`) / the roles board (`ROLES`, `5109765930`) in
 `src/mapping/boards.ts` when its comparison key (`companyKey` / `roleKey`) is not there yet, with source `פורטל`. Best

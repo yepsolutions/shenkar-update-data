@@ -24,8 +24,16 @@ const eventSchema = z
 /** Pulled from the (loosely documented) payload: value.label.text for status columns. */
 const statusLabel = (v: any): string => (typeof v?.label?.text === "string" ? v.label.text : "");
 
-export function webhookRouter(deps: { store: Store; log: Logger; config: Pick<Config, "WEBHOOK_TOKEN" | "MONDAY_SIGNING_SECRET">; kick?: () => Promise<void> }) {
+export function webhookRouter(deps: {
+  store: Store;
+  log: Logger;
+  config: Pick<Config, "WEBHOOK_TOKEN" | "MONDAY_SIGNING_SECRET"> & Partial<Pick<Config, "PARENT_STATUS_RULE_V2">>;
+  kick?: () => Promise<void>;
+}) {
   const { store, log, config, kick } = deps;
+  // PARENT_STATUS_RULE_V2 (on unless exactly false): a decision that was cleared (no label) is a reset too and refreshes the
+  // parent like נדחה / ממתין לאישור. false = a cleared decision is ignored, as before.
+  const refreshOnCleared = config.PARENT_STATUS_RULE_V2 !== false;
   const r = Router();
 
   r.post("/handle-approval", async (req: Request, res: Response) => {
@@ -70,7 +78,7 @@ export function webhookRouter(deps: { store: Store; log: Logger; config: Pick<Co
     if (ev.columnId !== SUB_COLS.decision) return ignore("other_column");
     if (ev.boardId && ev.boardId !== SUBITEM_BOARD_ID && ev.boardId !== PARENT_BOARD_ID) return ignore("other_board");
     const label = statusLabel(ev.value);
-    if (label === LABELS.rejected || label === LABELS.pendingApproval) {
+    if (label === LABELS.rejected || label === LABELS.pendingApproval || (refreshOnCleared && label === "")) {
       // The parent's application status follows the decisions, so any decision change recalculates it.
       store.enqueue(subitemId, ev.parentItemId ?? null, "parent");
       log.info("webhook_parent_refresh_enqueued", { subitemId });

@@ -77,8 +77,8 @@ const upd = (w: World, nv: string, decision = A) =>
 const setDecision = (w: World, id: string, label: string) => (w.fake.items.get(id)!.columns.color_mm90s5mz!.text = label);
 
 describe("parent status integration", () => {
-  it("one approved executed + others still pending ⇒ בתהליך; completes when the rest are decided", async () => {
-    const w = world();
+  it("one approved executed + others still pending ⇒ בתהליך; completes when the rest are decided (rule V2 off)", async () => {
+    const w = world({ parentStatusRuleV2: false });
     careerRecord(w);
     const a = upd(w, "A");
     const b = upd(w, "B", P);
@@ -108,8 +108,8 @@ describe("parent status integration", () => {
     void a;
   });
 
-  it("the parent shows בתהליך while a pending subitem exists, even before anything executes", async () => {
-    const w = world();
+  it("the parent shows בתהליך while a pending subitem exists, even before anything executes (rule V2 off)", async () => {
+    const w = world({ parentStatusRuleV2: false });
     careerRecord(w);
     const a = upd(w, "A", P);
     upd(w, "B", P);
@@ -146,8 +146,8 @@ describe("parent status integration", () => {
     expect(parentStatus(w)).toBe("הושלם");
   });
 
-  it("rejecting the last pending subitem marks it בוצע and completes the parent (webhook job)", async () => {
-    const w = world();
+  it("rejecting the last pending subitem marks it בוצע and completes the parent (webhook job) (rule V2 off)", async () => {
+    const w = world({ parentStatusRuleV2: false });
     careerRecord(w);
     const a = upd(w, "A");
     const pending = upd(w, "P", P);

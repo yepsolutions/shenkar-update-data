@@ -22,6 +22,25 @@ export function deriveApplicationStatus(subs: Array<{ decision: string; sync: st
 }
 
 /**
+ * PARENT_STATUS_RULE_V2: the request's apply status, evaluated in this order (rejected subitems are marked בוצע first, as
+ * in the rule above, and otherwise do not count):
+ *   1. no subitems                                                        → טרם הוחל
+ *   2. an approved subitem whose sync is not final (not בוצע and not נכשל:
+ *      empty, טרם בוצע, בתהליך)                                           → בתהליך (queued or running)
+ *   3. else an approved subitem whose sync is נכשל                         → נכשל
+ *   4. else a subitem without a final decision (neither approved nor rejected) → טרם הוחל
+ *   5. else                                                               → הושלם (every approved one is בוצע)
+ */
+export function deriveApplicationStatusV2(subs: Array<{ decision: string; sync: string }>): string {
+  if (subs.length === 0) return LABELS.appNotApplied;
+  const approved = subs.filter((s) => s.decision === LABELS.approved);
+  if (approved.some((s) => s.sync !== LABELS.syncDone && s.sync !== LABELS.syncFailed)) return LABELS.appRunning;
+  if (approved.some((s) => s.sync === LABELS.syncFailed)) return LABELS.appFailed;
+  if (subs.some((s) => s.decision !== LABELS.approved && s.decision !== LABELS.rejected)) return LABELS.appNotApplied;
+  return LABELS.appDone;
+}
+
+/**
  * The parent column's labels have been renamed before. Each wanted status lists the existing labels that may
  * express it, in order of preference. Only labels that exist on the live column are ever written; nothing is created.
  */
@@ -29,6 +48,7 @@ const LABEL_CANDIDATES: Record<string, string[]> = {
   [LABELS.appRunning]: [LABELS.appRunning, "מתבצע"],
   [LABELS.appDone]: [LABELS.appDone, "בוצע"],
   [LABELS.appNotApplied]: [LABELS.appNotApplied],
+  [LABELS.appFailed]: [LABELS.appFailed],
 };
 
 export function resolveParentLabel(wanted: string, live: string[]): string | null {
@@ -36,8 +56,20 @@ export function resolveParentLabel(wanted: string, live: string[]): string | nul
   return (LABEL_CANDIDATES[wanted] ?? [wanted]).find((l) => have.has(l)) ?? null;
 }
 
+export interface ParentSyncOptions {
+  /** PARENT_STATUS_RULE_V2; only exactly true uses the new rule (false/absent = the rule above, as before). */
+  ruleV2?: boolean;
+  /** For parent_status_label_fallback (ids only). */
+  log?: Logger;
+}
+
 /** One calculation from CURRENT monday state; writes only if the parent label differs. Returns the label. */
-export async function syncParentOnce(api: MondayApi, parentId: string, liveLabels?: string[]): Promise<string | null> {
+export async function syncParentOnce(
+  api: MondayApi,
+  parentId: string,
+  liveLabels?: string[],
+  opts: ParentSyncOptions = {},
+): Promise<string | null> {
   const [parent, subs] = await Promise.all([api.getItem(parentId), api.listSubitems(parentId)]);
   if (!parent || parent.boardId !== PARENT_BOARD_ID) return null;
   // Rejected subitems are never executed: mark them בוצע (also backfills older rejected ones). Only the sync
@@ -51,10 +83,14 @@ export async function syncParentOnce(api: MondayApi, parentId: string, liveLabel
   const labels =
     liveLabels ??
     ((await api.getBoardColumns(PARENT_BOARD_ID)).find((c) => c.id === PARENT_COLS.application)?.labels ?? []).map((l) => l.label);
-  const wanted = deriveApplicationStatus(
-    subs.map((s) => ({ decision: text(s, SUB_COLS.decision), sync: text(s, SUB_COLS.sync) })),
-  );
-  const label = resolveParentLabel(wanted, labels);
+  const derive = opts.ruleV2 === true ? deriveApplicationStatusV2 : deriveApplicationStatus;
+  const wanted = derive(subs.map((s) => ({ decision: text(s, SUB_COLS.decision), sync: text(s, SUB_COLS.sync) })));
+  let label = resolveParentLabel(wanted, labels);
+  if (!label && wanted === LABELS.appFailed) {
+    // The label נכשל is new on the live column: until the owner adds it, write בתהליך as before and never throw.
+    label = resolveParentLabel(LABELS.appRunning, labels);
+    if (label) opts.log?.warn("parent_status_label_fallback", { parentId, wanted: "failed", used: "running" });
+  }
   if (!label) throw new Error("PARENT_STATUS_LABEL_MISSING");
   if (text(parent, PARENT_COLS.application) !== label) {
     // Only the application-status column is written; the reviewer's decisions are never touched.
@@ -74,6 +110,8 @@ export class ParentStatusSync {
     private readonly api: MondayApi,
     private readonly store: Store,
     private readonly log: Logger,
+    /** PARENT_STATUS_RULE_V2 (the caller resolves the switch; false = the previous rule exactly). */
+    private readonly ruleV2 = false,
   ) {}
 
   async refresh(parentId: string | undefined | null): Promise<void> {
@@ -96,7 +134,7 @@ export class ParentStatusSync {
       try {
         while (this.store.takeParentDirty(parentId)) {
           try {
-            const label = await syncParentOnce(this.api, parentId);
+            const label = await syncParentOnce(this.api, parentId, undefined, { ruleV2: this.ruleV2, log: this.log });
             this.log.info("parent_status_synced", { parentId, label });
           } catch (e) {
             this.store.markParentDirty(parentId); // keep for the sweeper

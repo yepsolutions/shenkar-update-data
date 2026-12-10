@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config";
 import { MondayIncompleteError, MondayRejectedError, MondayUncertainError } from "../src/errors";
 import { Executor } from "../src/execution/executor";
+import { Worker } from "../src/execution/worker";
 import { registrationEmailKey } from "../src/execution/registration";
 import { createLogger, type Logger } from "../src/logger";
 import { BOARDS, PARENT_BOARD_ID } from "../src/mapping/boards";
@@ -53,6 +54,8 @@ function regWorld(
     registrationApply?: boolean;
     registrationLinkEmptyEmail?: boolean;
     registrationDepartmentOther?: boolean;
+    registrationLinkEducation?: boolean;
+    registrationLinkFillEmpty?: boolean;
     parent?: Record<string, string>;
   } = {},
 ): World {
@@ -61,6 +64,8 @@ function regWorld(
     registrationApply: opts.registrationApply,
     registrationLinkEmptyEmail: opts.registrationLinkEmptyEmail,
     registrationDepartmentOther: opts.registrationDepartmentOther,
+    registrationLinkEducation: opts.registrationLinkEducation,
+    registrationLinkFillEmpty: opts.registrationLinkFillEmpty,
   });
   w.fake.add(PARENT_BOARD_ID, PARENT, {
     req_type: "בוגר שלא זוהה",
@@ -104,7 +109,14 @@ function regSub(
   });
 }
 
-function executorWith(w: World, log: Logger, store: Store = w.store, registrationApply?: boolean, referralApply?: boolean) {
+function executorWith(
+  w: World,
+  log: Logger,
+  store: Store = w.store,
+  registrationApply?: boolean,
+  referralApply?: boolean,
+  linkExtras?: boolean,
+) {
   return new Executor({
     api: w.fake,
     store,
@@ -113,6 +125,8 @@ function executorWith(w: World, log: Logger, store: Store = w.store, registratio
     convert: { phoneCountry: "IL" },
     registrationApply,
     referralApply,
+    registrationLinkEducation: linkExtras,
+    registrationLinkFillEmpty: linkExtras,
   });
 }
 
@@ -687,18 +701,24 @@ const alumniWrites = (w: World) => w.fake.mutations.filter((m) => m.kind === "ch
 
 /** A registration request (as the portal sends it) whose ID is on the existing record 250. */
 function linkWorld(
-  opts: { stored?: string; record?: Record<string, string>; id?: string; registrationLinkEmptyEmail?: boolean } = {},
+  opts: { stored?: string; record?: Record<string, string>; id?: string; registrationLinkEmptyEmail?: boolean; extras?: boolean } = {},
 ): { w: World; s: string } {
   const id = opts.id ?? ID;
-  const w = regWorld({ registrationLinkEmptyEmail: opts.registrationLinkEmptyEmail, parent: { id_entered: id } });
+  // extras: REGISTRATION_LINK_EDUCATION and REGISTRATION_LINK_FILL_EMPTY together (undefined = on, the default).
+  const w = regWorld({
+    registrationLinkEmptyEmail: opts.registrationLinkEmptyEmail,
+    registrationLinkEducation: opts.extras,
+    registrationLinkFillEmpty: opts.extras,
+    parent: { id_entered: id },
+  });
   w.fake.add(BOARDS.alumni.id, RECORD, { national_id: opts.stored ?? id, first_name: "קיים", ...opts.record });
   const s = regSub(w, { fields: { id_entered: id } });
   return { w, s };
 }
 
 describe("registration: record found by the ID has no email (REGISTRATION_LINK_EMPTY_EMAIL)", () => {
-  it("writes the request's email into the record's email_main; no new graduate, no Education record", async () => {
-    const { w, s } = linkWorld();
+  it("writes the request's email into the record's email_main; no new graduate, no Education record (education/fill switches off)", async () => {
+    const { w, s } = linkWorld({ extras: false });
     expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
     expect(w.fake.col(RECORD, "email_main")).toBe(EMAIL);
     expect(creates(w, BOARDS.alumni.id)).toHaveLength(0);
@@ -828,26 +848,26 @@ describe("registration: record found by the ID has no email (REGISTRATION_LINK_E
     }
   });
 
-  it("the record's main email is already the request's (other case): done, no second write", async () => {
-    const { w, s } = linkWorld({ record: { email_main: EMAIL.toLowerCase() } });
+  it("the record's main email is already the request's (other case): done, no second write (education/fill switches off)", async () => {
+    const { w, s } = linkWorld({ record: { email_main: EMAIL.toLowerCase() }, extras: false });
     expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
     expect(w.fake.targetMutations()).toHaveLength(0);
     expect(sync(w, s)).toBe("בוצע");
     expect(w.fake.col(PARENT, "alumni_id")).toBe(ID);
   });
 
-  it("approving again, or with the local state lost, writes nothing more", async () => {
-    const { w, s } = linkWorld();
+  it("approving again, or with the local state lost, writes nothing more (education/fill switches off)", async () => {
+    const { w, s } = linkWorld({ extras: false });
     await w.exec.process(s);
     expect(await w.exec.process(s)).toMatchObject({ status: "skipped", reason: "applied" });
-    const fresh = executorWith(w, createLogger("error", () => {}), new Store(":memory:", () => w.clock.t, 60_000, 5));
+    const fresh = executorWith(w, createLogger("error", () => {}), new Store(":memory:", () => w.clock.t, 60_000, 5), undefined, undefined, false);
     expect(await fresh.process(s)).toMatchObject({ status: "applied" });
     expect(alumniWrites(w)).toHaveLength(1);
     expect(creates(w, BOARDS.alumni.id)).toHaveLength(0);
   });
 
-  it("a lost answer to the write is checked by reading the record: done, one write", async () => {
-    const { w, s } = linkWorld();
+  it("a lost answer to the write is checked by reading the record: done, one write (education/fill switches off)", async () => {
+    const { w, s } = linkWorld({ extras: false });
     w.fake.hooks.after = (kind, args) => {
       if (kind === "change" && args.boardId === BOARDS.alumni.id) {
         w.fake.hooks.after = undefined;
@@ -873,8 +893,8 @@ describe("registration: record found by the ID has no email (REGISTRATION_LINK_E
     }
   });
 
-  it("crash right after the write: recovery finishes with no second write", async () => {
-    const { w, s } = linkWorld();
+  it("crash right after the write: recovery finishes with no second write (education/fill switches off)", async () => {
+    const { w, s } = linkWorld({ extras: false });
     w.fake.hooks.after = (kind, args) => {
       if (kind === "change" && args.boardId === BOARDS.alumni.id) {
         w.fake.hooks.after = undefined;
@@ -891,8 +911,8 @@ describe("registration: record found by the ID has no email (REGISTRATION_LINK_E
     expect(w.fake.col(PARENT, "alumni_id")).toBe(ID);
   });
 
-  it("crash after the write was recorded as done (before the parent link): recovery finishes the parent", async () => {
-    const { w, s } = linkWorld();
+  it("crash after the write was recorded as done (before the parent link): recovery finishes the parent (education/fill switches off)", async () => {
+    const { w, s } = linkWorld({ extras: false });
     let failParent = true;
     const orig = w.fake.changeColumns.bind(w.fake);
     w.fake.changeColumns = async (b, i, v) => {
@@ -951,5 +971,314 @@ describe("registration: record found by the ID has no email (REGISTRATION_LINK_E
   it("the passport-like rule is the portal's: 5 to 20 capital letters/digits, not a valid Israeli ID", () => {
     for (const v of [PASSPORT, "ZZ999", "123456789", "039337424"]) expect(isPassportLikeId(v)).toBe(true);
     for (const v of [ID, "ab123456", "AB12", "A".repeat(21), "AB-12345", ""]) expect(isPassportLikeId(v)).toBe(false);
+  });
+});
+
+// ---- link path: Education record and empty fields (REGISTRATION_LINK_EDUCATION, REGISTRATION_LINK_FILL_EMPTY) -------
+
+const SHENKAR = "שנקר. הנדסה. עיצוב. אמנות";
+const kill = () => new (class Kill extends Error {})("kill -9");
+/** Alumni-board writes whose columns include `column`. */
+const alumniWritesOf = (w: World, column: string) => alumniWrites(w).filter((m) => column in m.args.values);
+/** Model a true crash after the hook fired: processing, phase mutating, lease expired; then recovery. */
+async function crashAndRecover(w: World) {
+  w.store.db.prepare("UPDATE changes SET state='processing', phase='mutating', lease_expires_at=0, lease_owner='dead' WHERE change_id=?").run(CHG);
+  w.worker.recoverStale();
+  await w.worker.drain();
+}
+
+describe("link path: the Education record (REGISTRATION_LINK_EDUCATION)", () => {
+  it("after the email, creates the Education record as the create path does, linked to the graduate", async () => {
+    const { w, s } = linkWorld();
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    expect(Object.keys(alumniWrites(w)[0]!.args.values)).toEqual(["email_main"]); // the email first, as before
+    expect(creates(w, BOARDS.alumni.id)).toHaveLength(0);
+    const [e] = creates(w, BOARDS.education.id);
+    expect(creates(w, BOARDS.education.id)).toHaveLength(1);
+    expect(Object.keys(e!.args.values).sort()).toEqual(["alumni_id", "department", "end_year", "faculty", "institution"]);
+    expect(e!.args.values.alumni_id).toBe(ID);
+    expect(e!.args.name).toBe(NAME);
+    expect(w.fake.col(e!.args.id, "institution")).toBe(SHENKAR);
+    expect(w.fake.col(e!.args.id, "faculty")).toBe("עיצוב");
+    expect(w.fake.col(e!.args.id, "department")).toBe("עיצוב תעשייתי");
+    expect(w.fake.col(e!.args.id, "end_year")).toBe("2019");
+    // the email write comes before the create
+    const order = w.fake.mutations.map((m) => (m.kind === "create" ? "create" : Object.keys(m.args.values).join("+")));
+    expect(order.indexOf("email_main")).toBeLessThan(order.indexOf("create"));
+    expect(sync(w, s)).toBe("בוצע");
+    expect(w.fake.col(PARENT, "alumni_id")).toBe(ID);
+    expect(w.fake.col(PARENT, "color_mm9085gm")).toBe("הושלם");
+    expect(w.fake.col(s, "text_mm90g839")).toBeNull(); // unchanged: the link path does not write the pointer
+  });
+
+  it("an unlisted department: department אחר + degree_free, no faculty (and faculty אחר with REGISTRATION_DEPARTMENT_OTHER=false)", async () => {
+    for (const other of [true, false]) {
+      const w = regWorld({ registrationDepartmentOther: other, parent: { id_entered: ID } });
+      w.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים" });
+      const s = regSub(w, { fields: { department_estimate: "עיצוב שיער" } });
+      expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+      const [e] = creates(w, BOARDS.education.id);
+      expect(w.fake.col(e!.args.id, "degree_free")).toBe("עיצוב שיער");
+      expect(w.fake.col(e!.args.id, "department")).toBe(other ? "אחר" : null);
+      expect(w.fake.col(e!.args.id, "faculty")).toBe(other ? null : "אחר");
+    }
+  });
+
+  it("the record stores the ID without leading zeros: the Education record gets the same form", async () => {
+    const { w, s } = linkWorld({ stored: STRIPPED });
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    expect(creates(w, BOARDS.education.id)[0]!.args.values.alumni_id).toBe(STRIPPED);
+  });
+
+  it("passport-like ID: the Education record gets that ID", async () => {
+    const { w, s } = linkWorld({ id: PASSPORT });
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    expect(creates(w, BOARDS.education.id)[0]!.args.values.alumni_id).toBe(PASSPORT);
+  });
+
+  it.each([
+    ["the 9-digit form", ID],
+    ["the form without leading zeros", STRIPPED],
+  ])("the graduate already has a Shenkar Education record (%s, other values): none created, logged", async (_n, owner) => {
+    const lines: string[] = [];
+    const { w, s } = linkWorld();
+    w.fake.add(BOARDS.education.id, "700", { alumni_id: owner, institution: SHENKAR, end_year: "2010" });
+    expect(await executorWith(w, createLogger("info", (l) => lines.push(l))).process(s)).toMatchObject({ status: "applied" });
+    expect(creates(w, BOARDS.education.id)).toHaveLength(0);
+    expect(w.fake.col(RECORD, "email_main")).toBe(EMAIL);
+    expect(lines.some((l) => l.includes("link_education_skipped_existing"))).toBe(true);
+    expect(sync(w, s)).toBe("בוצע");
+  });
+
+  it("only another institution, or an archived Shenkar record: the Education record is created", async () => {
+    const { w, s } = linkWorld();
+    w.fake.add(BOARDS.education.id, "700", { alumni_id: ID, institution: "אוניברסיטת תל אביב" });
+    w.fake.add(BOARDS.education.id, "701", { alumni_id: ID, institution: SHENKAR }, { state: "archived" });
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    expect(creates(w, BOARDS.education.id)).toHaveLength(1);
+  });
+
+  it("a request without education data creates none; a year alone is education data", async () => {
+    for (const [fields, n] of [
+      [{ department_estimate: "", graduation_year_estimate: "" }, 0],
+      [{ department_estimate: "", graduation_year_estimate: "בערך 2010" }, 0],
+      [{ department_estimate: "", graduation_year_estimate: "2012" }, 1],
+    ] as const) {
+      const w = regWorld({ parent: { id_entered: ID } });
+      w.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים" });
+      const s = regSub(w, { fields: { ...fields } });
+      expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+      expect(creates(w, BOARDS.education.id)).toHaveLength(n);
+      if (n) expect(Object.keys(creates(w, BOARDS.education.id)[0]!.args.values).sort()).toEqual(["alumni_id", "end_year", "institution"]);
+    }
+  });
+
+  it("a department label missing on the board fails before anything is written, like the create path", async () => {
+    const w = regWorld({ parent: { id_entered: ID } });
+    w.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים" });
+    const s = regSub(w, { fields: { department_estimate: "עיצוב אופנה" } }); // listed, label absent in the fake board
+    expect(await w.exec.process(s)).toMatchObject({ status: "failed", code: "INVALID_VALUE_UNKNOWN_LABEL" });
+    expect(w.fake.targetMutations()).toHaveLength(0);
+    expect(sync(w, s)).toBe("נכשל");
+  });
+
+  it("switch off alone: the fields are filled, no Education record", async () => {
+    const w = regWorld({ registrationLinkEducation: false, parent: { id_entered: ID } });
+    w.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים" });
+    expect(await w.exec.process(regSub(w))).toMatchObject({ status: "applied" });
+    expect(creates(w, BOARDS.education.id)).toHaveLength(0);
+    expect(alumniWritesOf(w, "last_name")).toHaveLength(1);
+  });
+});
+
+describe("link path: empty fields filled (REGISTRATION_LINK_FILL_EMPTY)", () => {
+  it("writes last name and mobile where empty; the existing first name stays; national_id never written", async () => {
+    const { w, s } = linkWorld();
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    const fills = alumniWrites(w).filter((m) => !("email_main" in m.args.values));
+    expect(fills).toHaveLength(1);
+    expect(Object.keys(fills[0]!.args.values).sort()).toEqual(["last_name", "mobile"]);
+    expect(fills[0]!.args.itemId).toBe(RECORD);
+    expect(w.fake.col(RECORD, "first_name")).toBe("קיים");
+    expect(w.fake.col(RECORD, "last_name")).toBe(LAST);
+    expect(w.fake.col(RECORD, "mobile")).toBe("0547654321");
+    for (const m of alumniWrites(w)) expect(Object.keys(m.args.values)).not.toContain("national_id");
+  });
+
+  it("never overwrites: a record with every field set gets the email only", async () => {
+    const { w, s } = linkWorld({ record: { first_name: "קיים", last_name: "ותיק", mobile: "0501234567" } });
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    expect(alumniWrites(w).map((m) => Object.keys(m.args.values))).toEqual([["email_main"]]);
+    expect(w.fake.col(RECORD, "last_name")).toBe("ותיק");
+    expect(w.fake.col(RECORD, "mobile")).toBe("0501234567");
+  });
+
+  it("an invalid phone: ignored when the record has a mobile, fails before any write when it would be written", async () => {
+    const a = regWorld({ parent: { id_entered: ID } });
+    a.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים", mobile: "0501234567" });
+    expect(await a.exec.process(regSub(a, { fields: { mobile: "054.7654321" } }))).toMatchObject({ status: "applied" });
+    expect(a.fake.col(RECORD, "mobile")).toBe("0501234567");
+    const b = regWorld({ parent: { id_entered: ID } });
+    b.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים" });
+    const sb = regSub(b, { fields: { mobile: "054.7654321" } });
+    expect(await b.exec.process(sb)).toMatchObject({ status: "failed", code: "INVALID_VALUE_INVALID_PHONE" });
+    expect(b.fake.targetMutations()).toHaveLength(0);
+  });
+
+  it("switch off alone: the Education record is created, no field is filled", async () => {
+    const w = regWorld({ registrationLinkFillEmpty: false, parent: { id_entered: ID } });
+    w.fake.add(BOARDS.alumni.id, RECORD, { national_id: ID, first_name: "קיים" });
+    expect(await w.exec.process(regSub(w))).toMatchObject({ status: "applied" });
+    expect(alumniWrites(w).map((m) => Object.keys(m.args.values))).toEqual([["email_main"]]);
+    expect(creates(w, BOARDS.education.id)).toHaveLength(1);
+  });
+
+  it("config: both on by default, \"false\" turns each off, anything else is refused", () => {
+    const base = { MONDAY_API_TOKEN: "x".repeat(20) };
+    for (const key of ["REGISTRATION_LINK_EDUCATION", "REGISTRATION_LINK_FILL_EMPTY"] as const) {
+      expect(loadConfig(base)[key]).toBe(true);
+      expect(loadConfig({ ...base, [key]: "" })[key]).toBe(true);
+      expect(loadConfig({ ...base, [key]: "false" })[key]).toBe(false);
+      expect(() => loadConfig({ ...base, [key]: "no" })).toThrow(new RegExp(key));
+    }
+  });
+});
+
+describe("link path with Education and fill: repeats, lost answers and crashes never write twice", () => {
+  /** Exactly one email write, one fill write and one Education record. */
+  const once = (w: World) => {
+    expect(alumniWritesOf(w, "email_main")).toHaveLength(1);
+    expect(alumniWritesOf(w, "last_name")).toHaveLength(1);
+    expect(creates(w, BOARDS.education.id)).toHaveLength(1);
+    expect(creates(w, BOARDS.alumni.id)).toHaveLength(0);
+  };
+
+  it("approving again, or with the local state lost: nothing more is written", async () => {
+    const { w, s } = linkWorld();
+    await w.exec.process(s);
+    expect(await w.exec.process(s)).toMatchObject({ status: "skipped", reason: "applied" });
+    const fresh = executorWith(w, createLogger("error", () => {}), new Store(":memory:", () => w.clock.t, 60_000, 5));
+    expect(await fresh.process(s)).toMatchObject({ status: "applied" });
+    once(w);
+  });
+
+  it("a lost answer to the Education create is reconciled: one record", async () => {
+    const { w, s } = linkWorld();
+    w.fake.hooks.after = (kind, args) => {
+      if (kind === "create" && args.boardId === BOARDS.education.id) {
+        w.fake.hooks.after = undefined;
+        throw lost();
+      }
+    };
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    once(w);
+  });
+
+  it.each([
+    ["monday refuses", () => new MondayRejectedError("ColumnValueException"), "MONDAY_REJECTED_ColumnValueException"],
+    ["answer lost, nothing created", () => new MondayUncertainError("timeout"), "MUTATION_FAILED_NOT_APPLIED"],
+  ])("the Education create fails (%s): נכשל with a reason; re-approval creates only the Education record", async (_n, err, code) => {
+    const { w, s } = linkWorld();
+    w.fake.hooks.before = (kind, args) => {
+      if (kind === "create" && args.boardId === BOARDS.education.id) throw err();
+    };
+    expect(await w.exec.process(s)).toMatchObject({ status: "failed", code });
+    expect(sync(w, s)).toBe("נכשל");
+    expect(w.fake.col(s, "text_mm903ne6")).toContain(`[${code}]`);
+    expect(w.fake.col(RECORD, "email_main")).toBe(EMAIL); // the email and fields stay written
+    expect(creates(w, BOARDS.education.id)).toHaveLength(0);
+    w.fake.hooks.before = undefined;
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    once(w);
+    expect(sync(w, s)).toBe("בוצע");
+    expect(w.fake.col(s, "text_mm903ne6")).toBe("");
+  });
+
+  it("crash right after the Education create: recovery reconciles it, no second record", async () => {
+    const { w, s } = linkWorld();
+    w.fake.hooks.after = (kind, args) => {
+      if (kind === "create" && args.boardId === BOARDS.education.id) {
+        w.fake.hooks.after = undefined;
+        throw kill();
+      }
+    };
+    await w.exec.process(s).catch(() => {});
+    expect(JSON.parse(w.store.get(CHG)!.intent!)).toMatchObject({ kind: "link_email", stage: "education" });
+    const lines: string[] = [];
+    w.store.db.prepare("UPDATE changes SET state='processing', phase='mutating', lease_expires_at=0, lease_owner='dead' WHERE change_id=?").run(CHG);
+    const worker = new Worker(w.store, executorWith(w, createLogger("info", (l) => lines.push(l))), createLogger("error", () => {}), 1000, 3);
+    worker.recoverStale();
+    await worker.drain();
+    // finished by the reconcile of the recorded create (not by validating again)
+    expect(lines.filter((l) => l.includes('"reconciled"')).map((l) => JSON.parse(l).result)).toEqual(["applied"]);
+    expect(w.store.get(CHG)!.state).toBe("applied");
+    once(w);
+    expect(sync(w, s)).toBe("בוצע");
+    expect(w.fake.col(PARENT, "alumni_id")).toBe(ID);
+  });
+
+  it.each([
+    ["the email write", "email_main"],
+    ["the fill write", "last_name"],
+  ])("crash right after %s: recovery writes nothing twice and creates the Education record once", async (_n, column) => {
+    const { w, s } = linkWorld();
+    w.fake.hooks.after = (kind, args) => {
+      if (kind === "change" && args.boardId === BOARDS.alumni.id && column in args.values) {
+        w.fake.hooks.after = undefined;
+        throw kill();
+      }
+    };
+    await w.exec.process(s).catch(() => {});
+    await crashAndRecover(w);
+    expect(w.store.get(CHG)!.state).toBe("applied");
+    once(w);
+    expect(sync(w, s)).toBe("בוצע");
+  });
+
+  it("a lost answer to the fill write is checked by reading the record: one write, then the Education record", async () => {
+    const { w, s } = linkWorld();
+    w.fake.hooks.after = (kind, args) => {
+      if (kind === "change" && args.boardId === BOARDS.alumni.id && "last_name" in args.values) {
+        w.fake.hooks.after = undefined;
+        throw lost();
+      }
+    };
+    expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+    once(w);
+  });
+
+  it("the fill write refused or not saved: נכשל; re-approval fills and creates once", async () => {
+    for (const err of [() => new MondayRejectedError("ColumnValueException"), () => new MondayUncertainError("timeout")]) {
+      const { w, s } = linkWorld();
+      w.fake.hooks.before = (kind, args) => {
+        if (kind === "change" && args.boardId === BOARDS.alumni.id && "last_name" in args.values) throw err();
+      };
+      expect(await w.exec.process(s)).toMatchObject({ status: "failed" });
+      expect(w.fake.col(RECORD, "last_name")).toBeNull();
+      expect(creates(w, BOARDS.education.id)).toHaveLength(0);
+      w.fake.hooks.before = undefined;
+      expect(await w.exec.process(s)).toMatchObject({ status: "applied" });
+      once(w);
+    }
+  });
+
+  it("no ID, email, phone or name in the logs", async () => {
+    const lines: string[] = [];
+    const log = createLogger("debug", (l) => lines.push(l));
+    const { w, s } = linkWorld();
+    w.fake.hooks.after = (kind, args) => {
+      if (kind === "create" && args.boardId === BOARDS.education.id) {
+        w.fake.hooks.after = undefined;
+        throw lost();
+      }
+    };
+    await executorWith(w, log).process(s);
+    const e = linkWorld();
+    e.w.fake.add(BOARDS.education.id, "700", { alumni_id: ID, institution: SHENKAR });
+    await executorWith(e.w, log).process(e.s);
+    const all = lines.join("\n");
+    for (const event of ["registration_link_fields_filled", "registration_link_education_created", "link_education_skipped_existing"])
+      expect(all).toContain(event);
+    for (const secret of [ID, STRIPPED, EMAIL, EMAIL.toLowerCase(), "7654321", FIRST, LAST]) expect(all).not.toContain(secret);
   });
 });

@@ -3,3 +3,5 @@ dist
 data
 .env
 *.sqlite*
+*.md
+!README.md

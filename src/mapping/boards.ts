@@ -48,6 +48,11 @@ export const LABELS = {
   appNotApplied: "טרם הוחל",
   appRunning: "בתהליך",
   appDone: "הושלם",
+  /**
+   * Parent label for "an approved change failed" (PARENT_STATUS_RULE_V2). New on the live column: the owner adds it. While it
+   * is missing, בתהליך is written instead (parent_status_label_fallback).
+   */
+  appFailed: "נכשל",
   opCreate: "הוספה",
   opUpdate: "עדכון",
   opDelete: "מחיקה",

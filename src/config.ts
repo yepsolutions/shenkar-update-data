@@ -55,6 +55,22 @@ const schema = z.object({
    * typed name in degree_free and no faculty. "false" = previous behaviour (faculty "אחר" + degree_free).
    */
   REGISTRATION_DEPARTMENT_OTHER: onByDefault(),
+  /**
+   * Switch, on by default: the request's apply status (parent color_mm9085gm) follows the new rule: an approved change
+   * queued or running → בתהליך; else a failed one → נכשל (בתהליך while that label is missing on the column); else an
+   * undecided change → טרם הוחל; else הושלם. A cleared decision also refreshes it (webhook). "false" = previous rule.
+   */
+  PARENT_STATUS_RULE_V2: onByDefault(),
+  /**
+   * Switch, on by default (with REGISTRATION_LINK_EMPTY_EMAIL): the link path also creates the Education record from the
+   * request (as a new graduate's), unless the graduate already has an Education record at Shenkar. "false" = as before.
+   */
+  REGISTRATION_LINK_EDUCATION: onByDefault(),
+  /**
+   * Switch, on by default (with REGISTRATION_LINK_EMPTY_EMAIL): the link path writes the request's first_name, last_name
+   * and mobile into the existing record, each only where the record's field is empty. "false" = as before (email only).
+   */
+  REGISTRATION_LINK_FILL_EMPTY: onByDefault(),
 });
 
 export type Config = z.infer<typeof schema>;

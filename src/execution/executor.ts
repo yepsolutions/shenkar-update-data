@@ -22,16 +22,21 @@ import { ParentStatusSync } from "./parentStatus";
 import { buildPlan, intentOf, reconcile, type Intent, type Plan } from "./plan";
 import {
   buildEmailLinkPlan,
+  buildLinkExtras,
   buildRegistrationPlan,
   createIntentOf,
   emailLinkIntent,
   isEmailLinkIntent,
   isRegistrationIntent,
+  linkFillValues,
   linkState,
   registrationEmailKey,
   registrationIntent,
   type CreateStep,
+  type EmailLinkIntent,
   type EmailLinkPlan,
+  type LinkExtrasPlan,
+  type LinkFillValue,
   type RegistrationIntent,
   type RegistrationPlan,
 } from "./registration";
@@ -62,6 +67,21 @@ export interface ExecutorDeps {
    * department "אחר" + degree_free with the faculty empty. false = previous behaviour (faculty "אחר" + degree_free).
    */
   registrationDepartmentOther?: boolean;
+  /**
+   * PARENT_STATUS_RULE_V2 switch; on unless exactly false: the request's apply status follows the new rule (parentStatus.ts
+   * deriveApplicationStatusV2, with the label נכשל). false = previous rule exactly.
+   */
+  parentStatusRuleV2?: boolean;
+  /**
+   * REGISTRATION_LINK_EDUCATION switch; on unless exactly false (needs REGISTRATION_LINK_EMPTY_EMAIL): the link path also
+   * creates the Education record from the request, unless the graduate already has a Shenkar one. false = previous behaviour.
+   */
+  registrationLinkEducation?: boolean;
+  /**
+   * REGISTRATION_LINK_FILL_EMPTY switch; on unless exactly false (needs REGISTRATION_LINK_EMPTY_EMAIL): the link path writes
+   * the request's first_name / last_name / mobile into the record only where that field is empty. false = previous behaviour.
+   */
+  registrationLinkFillEmpty?: boolean;
 }
 
 export type Outcome =
@@ -73,7 +93,7 @@ export class Executor {
   private readonly parents: ParentStatusSync;
 
   constructor(private readonly d: ExecutorDeps) {
-    this.parents = new ParentStatusSync(d.api, d.store, d.log);
+    this.parents = new ParentStatusSync(d.api, d.store, d.log, d.parentStatusRuleV2 !== false);
   }
 
   private get registration(): boolean {
@@ -82,6 +102,14 @@ export class Executor {
 
   private get linkEmptyEmail(): boolean {
     return this.registration && this.d.registrationLinkEmptyEmail !== false;
+  }
+
+  /** What the link path does besides the email (each switch on unless exactly false; both need the link path). */
+  private get linkExtras(): { education: boolean; fill: boolean } {
+    return {
+      education: this.linkEmptyEmail && this.d.registrationLinkEducation !== false,
+      fill: this.linkEmptyEmail && this.d.registrationLinkFillEmpty !== false,
+    };
   }
 
   /** The switches, as parseChange / changeIdPattern take them. */
@@ -309,8 +337,21 @@ export class Executor {
       const recorded = JSON.parse(intentJson);
       if (isRegistrationIntent(recorded)) return this.resumeRegistration(changeId, owner, subitemId, recorded, depth);
       if (isEmailLinkIntent(recorded)) {
+        const link = recorded as EmailLinkIntent;
+        if (link.stage === "education" && link.education) {
+          // The Education create may or may not have happened (REGISTRATION_LINK_EDUCATION): reconcile it as the create
+          // path does. Email and fields were done before this stage. Not found: validate again (below), where the Shenkar
+          // check decides afresh (a record that did get created is a Shenkar one, so none is created twice).
+          const rec = await reconcile(api, link.education);
+          log.info("reconciled", { changeId, result: rec.status });
+          if (rec.status === "applied") {
+            store.setMutated(changeId, owner, null);
+            return this.finalizeEmailLink(changeId, owner, subitemId, link.nationalId);
+          }
+        }
         // The email write may or may not have happened: validate again. The record then shows this email (done, no
-        // second write), still none (written again; the write is idempotent) or another one (fails).
+        // second write), still none (written again; the write is idempotent) or another one (fails). The same holds for
+        // the fields filled only where empty (REGISTRATION_LINK_FILL_EMPTY).
         if (depth >= 1) throw new ManualReviewError("RETRY_AFTER_RECONCILE_EXHAUSTED");
         store.clearIntent(changeId, owner);
         return this.run(changeId, owner, subitemId, "validating", null, null, depth + 1);
@@ -416,7 +457,11 @@ export class Executor {
     if (this.linkEmptyEmail) {
       // Before today's duplicate checks: the ID's one record has no email at all ⇒ write this email into it.
       const link = await buildEmailLinkPlan(req, this.d, registered);
-      if (link) return this.runEmailLink(changeId, owner, subitemId, req, link);
+      if (link) {
+        // REGISTRATION_LINK_EDUCATION / REGISTRATION_LINK_FILL_EMPTY: planned (values converted) before anything is written.
+        const extras = await buildLinkExtras(req, this.d, link, this.linkExtras);
+        return this.runEmailLink(changeId, owner, subitemId, req, link, extras);
+      }
     }
     const plan = await buildRegistrationPlan(req, this.d, registered);
     store.renew(changeId, owner);
@@ -547,6 +592,11 @@ export class Executor {
   // Steps: still approved → the record read again right before the write → email_main written (intent recorded first; a
   // lost answer is checked by reading the record) → local registrations list → parent alumni_id → sync בוצע. Nothing is
   // created, and text_mm90g839 is not written (it marks a record this registration created).
+  // With REGISTRATION_LINK_FILL_EMPTY / REGISTRATION_LINK_EDUCATION (on by default), after the local list: the record's
+  // empty name/mobile fields are filled (intent stage "fill") → the Education record is created unless the graduate has a
+  // Shenkar one (intent stage "education", reconciled like the create path) → parent alumni_id → sync בוצע. A re-run
+  // validates again from monday: the email is then "linked", filled fields are no longer empty, and a created Education
+  // record is a Shenkar one, so nothing is written twice. text_mm90g839 stays unwritten (a re-run would take the create path).
 
   private async runEmailLink(
     changeId: string,
@@ -554,6 +604,7 @@ export class Executor {
     subitemId: string,
     req: ChangeRequest,
     plan: EmailLinkPlan,
+    extras: LinkExtrasPlan = {},
   ): Promise<Outcome> {
     const { api, store, log } = this.d;
     if (req.op !== "register") throw new ValidationError("NOT_A_REGISTRATION");
@@ -603,8 +654,57 @@ export class Executor {
     }
     // Known locally at once: a registration with this email right after is stopped even while the search lags.
     store.rememberRegistration(plan.alumniId, plan.idKey, plan.emailKey);
+    if (extras.fill) await this.linkFillEmpty(changeId, owner, plan, record, extras.fill);
+    if (extras.education) {
+      store.beginMutation(changeId, owner, { ...emailLinkIntent(plan), stage: "education", education: createIntentOf(extras.education) });
+      const educationId = await this.createStep(extras.education, changeId, owner);
+      log.info("registration_link_education_created", { changeId, itemId: educationId });
+    } else if (extras.educationSkipped === "existing") {
+      log.info("link_education_skipped_existing", { changeId, itemId: plan.alumniId });
+    } else if (extras.educationSkipped === "no_data") {
+      log.info("link_education_skipped_no_data", { changeId });
+    }
     store.setMutated(changeId, owner, null);
     return this.finalizeEmailLink(changeId, owner, subitemId, plan.nationalId);
+  }
+
+  /**
+   * REGISTRATION_LINK_FILL_EMPTY: the request's values into the record's fields that are still empty (read right before
+   * the email write); a field with any value is never written. A lost answer is checked by reading the record.
+   */
+  private async linkFillEmpty(
+    changeId: string,
+    owner: string,
+    plan: EmailLinkPlan,
+    record: MItem,
+    fill: Record<string, LinkFillValue>,
+  ): Promise<void> {
+    const { api, store, log } = this.d;
+    const values = linkFillValues(record, fill);
+    const columns = Object.keys(values);
+    if (columns.length === 0) return;
+    store.beginMutation(changeId, owner, { ...emailLinkIntent(plan), stage: "fill" });
+    try {
+      await api.changeColumns(BOARDS.alumni.id, plan.alumniId, values);
+    } catch (e) {
+      if (e instanceof MondayRejectedError) {
+        store.clearIntent(changeId, owner);
+        throw e;
+      }
+      if (e instanceof MondayUncertainError || e instanceof MondayTransientError) {
+        log.warn("mutation_outcome_uncertain", { changeId });
+        const after = await api.getItem(plan.alumniId);
+        const saved =
+          !!after && columns.every((c) => comparableOfItem(fill[c]!.type, after.columns[c]) === fill[c]!.comparable);
+        if (!saved) {
+          store.clearIntent(changeId, owner);
+          throw new ValidationError("MUTATION_FAILED_NOT_APPLIED");
+        }
+      } else {
+        throw e;
+      }
+    }
+    log.info("registration_link_fields_filled", { changeId, itemId: plan.alumniId, count: columns.length });
   }
 
   private async finalizeEmailLink(changeId: string, owner: string, subitemId: string, nationalId: string): Promise<Outcome> {

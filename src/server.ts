@@ -66,7 +66,14 @@ const executor = new Executor({
   companySync,
   roleSync,
   registrationDepartmentOther: config.REGISTRATION_DEPARTMENT_OTHER,
+  parentStatusRuleV2: config.PARENT_STATUS_RULE_V2,
+  registrationLinkEducation: config.REGISTRATION_LINK_EDUCATION,
+  registrationLinkFillEmpty: config.REGISTRATION_LINK_FILL_EMPTY,
 });
+const linkOn = config.REGISTRATION_APPLY && config.REGISTRATION_LINK_EMPTY_EMAIL;
+log.info("parent_status_rule_v2", { enabled: config.PARENT_STATUS_RULE_V2 });
+log.info("registration_link_education", { enabled: linkOn && config.REGISTRATION_LINK_EDUCATION });
+log.info("registration_link_fill_empty", { enabled: linkOn && config.REGISTRATION_LINK_FILL_EMPTY });
 log.info("registration_apply", { enabled: config.REGISTRATION_APPLY });
 log.info("registration_link_empty_email", { enabled: config.REGISTRATION_APPLY && config.REGISTRATION_LINK_EMPTY_EMAIL });
 log.info("company_board_sync", { enabled: config.COMPANY_BOARD_SYNC, configured: companySync?.enabled ?? false });
